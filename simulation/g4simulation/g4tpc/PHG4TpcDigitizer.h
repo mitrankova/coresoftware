@@ -10,6 +10,7 @@
 
 #include <gsl/gsl_rng.h>
 
+#include <limits>
 #include <map>
 #include <string>   // for string
 #include <utility>  // for pair, make_pair
@@ -17,6 +18,7 @@
 
 class PHCompositeNode;
 class TrkrHit;
+class TrkrHitSetContainer;
 
 class PHG4TpcDigitizer : public SubsysReco
 {
@@ -41,6 +43,14 @@ class PHG4TpcDigitizer : public SubsysReco
   void SetENC(const float enc) { TpcEnc = enc; };
   void set_skip_noise_flag(const bool skip) { skip_noise = skip; }
 
+  //! Data-like zero suppression (default off = historical behaviour).
+  //! When on, every time bin is digitized on its own: the pedestal is subtracted
+  //! and the sample is kept only if (adc - pedestal) > threshold, with the
+  //! threshold given by SetADCThreshold (electrons above pedestal, converted to ADC).
+  //! Stored ADC values are pedestal-subtracted, as in real data, so the
+  //! reconstruction must use pedestal 0. The 5-bin readout window is not used.
+  void set_data_like_zero_suppression(const bool flag) { m_data_like_zs = flag; }
+
  private:
   void CalculateCylinderCellADCScale(PHCompositeNode *topNode);
   void DigitizeCylinderCells(PHCompositeNode *topNode);
@@ -58,6 +68,14 @@ class PHG4TpcDigitizer : public SubsysReco
   float ADCNoiseConversionGain {std::numeric_limits<float>::quiet_NaN()};
 
   bool skip_noise {false};
+
+  // data-like zero suppression
+  void DigitizeBinsDataLike(unsigned int layer, unsigned int side, unsigned int iphi, int ntbins, int nphibins,
+                            TrkrHitSetContainer *trkrhitsetcontainer);
+  float VoltageToAdc(float input_mV) const;
+  bool m_data_like_zs {false};
+  float m_pedestal_adc {0};       // set in InitRun
+  float m_zs_threshold_adc {0};   // set in InitRun
 
   std::vector<std::vector<TrkrHitSet::ConstIterator> > phi_sorted_hits;
   std::vector<float> adc_input;
