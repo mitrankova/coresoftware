@@ -25,6 +25,7 @@
 #include <gsl/gsl_rng.h>  // for gsl_rng_alloc
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>  // for exit
 #include <iostream>
@@ -53,6 +54,10 @@ PHG4TpcDigitizer::~PHG4TpcDigitizer()
 
 int PHG4TpcDigitizer::InitRun(PHCompositeNode *topNode)
 {
+  // data-like zero suppression works in ADC above pedestal: convert before the pedestal is added
+  m_pedestal_adc = Pedestal * ChargeToPeakVolts * 1.60e-04 * 1024.0 / 2200.0;
+  m_zs_threshold_adc = ADCThreshold * ChargeToPeakVolts * 1.60e-04 * 1024.0 / 2200.0;
+
   ADCThreshold += Pedestal;
 
   // Factor that converts the charge in each z bin into a voltage in each z bin
@@ -79,6 +84,13 @@ int PHG4TpcDigitizer::InitRun(PHCompositeNode *topNode)
   PHNodeIterator iter_dst(dstNode);
 
   CalculateCylinderCellADCScale(topNode);
+
+  if (m_data_like_zs)
+  {
+    std::cout << Name() << ": data-like zero suppression ON: per time bin, pedestal " << m_pedestal_adc
+              << " ADC subtracted, keep (adc - pedestal) > " << m_zs_threshold_adc
+              << " ADC; stored ADC is pedestal-subtracted (use pedestal 0 in reconstruction)" << std::endl;
+  }
 
   //----------------
   // Report Settings
@@ -405,6 +417,12 @@ void PHG4TpcDigitizer::DigitizeCylinderCells(PHCompositeNode *topNode)
           }
         }
 
+        if (m_data_like_zs)
+        {
+          DigitizeBinsDataLike(layer, side, iphi, ntbins, nphibins, trkrhitsetcontainer);
+          continue;
+        }
+
         // Now we can digitize the entire stream of t bins for this phi bin
         int binpointer = 0;
 
@@ -662,6 +680,66 @@ void PHG4TpcDigitizer::DigitizeCylinderCells(PHCompositeNode *topNode)
   // hittruthassoc->identify();
 
   return;
+}
+
+float PHG4TpcDigitizer::VoltageToAdc(float input_mV) const
+{
+  // same conversion as the standard path: input voltage x 1024 channels over 2200 mV max range
+  if (input_mV < 0)
+  {
+    return 0;
+  }
+  unsigned int adc_output = (unsigned int) (input_mV * 1024.0 / 2200.0);
+  adc_output = std::min<unsigned int>(adc_output, 1023);
+  return static_cast<float>(adc_output);
+}
+
+void PHG4TpcDigitizer::DigitizeBinsDataLike(unsigned int layer, unsigned int side, unsigned int iphi, int ntbins, int nphibins,
+                                            TrkrHitSetContainer *trkrhitsetcontainer)
+{
+  // Every time bin is treated independently, like the per-sample zero suppression
+  // applied to real data: raw ADC (with pedestal and noise, saturating at 1023),
+  // minus pedestal, kept only above threshold. adc_input already holds signal+noise
+  // for signal bins, and noise for empty bins unless skip_noise is set.
+  for (int it = 0; it < ntbins; it++)
+  {
+    TrkrHit *signal_hit = signal_hit_by_tbin[it];
+    if (!signal_hit && skip_noise)
+    {
+      continue;
+    }
+
+    const float raw_adc = VoltageToAdc(adc_input[it]);
+    const long subtracted = std::lround(raw_adc - m_pedestal_adc);
+
+    if (static_cast<float>(subtracted) <= m_zs_threshold_adc)
+    {
+      if (signal_hit)
+      {
+        signal_hit->setAdc(0);  // removed in the clean-up below
+      }
+      continue;
+    }
+
+    TrkrHit *hit = signal_hit;
+    if (!hit)
+    {
+      // noise fluctuation above threshold: create the hit as the standard path does
+      const unsigned int sector = 12 * iphi / nphibins;
+      const TrkrDefs::hitsetkey hitsetkey = TpcDefs::genHitSetKey(layer, sector, side);
+      auto hitset_iter = trkrhitsetcontainer->findOrAddHitSet(hitsetkey);
+      hit = new TrkrHitv2();
+      hitset_iter->second->addHitSpecificKey(TpcDefs::genHitKey(iphi, it), hit);
+    }
+    hit->setAdc(static_cast<unsigned int>(subtracted));  // > threshold >= 0, so never 0
+
+    if (Verbosity() > 2 && layer == 18)
+    {
+      std::cout << "data-like ZS: layer " << layer << " side " << side << " iphi " << iphi << " it " << it
+                << " raw adc " << raw_adc << " stored adc " << subtracted
+                << (signal_hit ? " (signal)" : " (noise)") << std::endl;
+    }
+  }
 }
 
 float PHG4TpcDigitizer::add_noise_to_bin(float signal)
