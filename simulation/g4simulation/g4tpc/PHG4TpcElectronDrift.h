@@ -3,6 +3,7 @@
 #ifndef G4TPC_PHG4TPCELECTRONDRIFT_H
 #define G4TPC_PHG4TPCELECTRONDRIFT_H
 
+#include "PHG4TpcGarfieldLut.h"
 #include "TpcClusterBuilder.h"
 
 #include <trackbase/ActsGeometry.h>
@@ -40,6 +41,8 @@ class PHG4TpcGeomContainer;
 class ClusHitsVerbose;
 class ActsGeometry;
 class TpcPrimaryIonizationModel;
+class PHG4TpcGeom;
+class PHParameters;
 
 class PHG4TpcElectronDrift : public SubsysReco, public PHParameterInterface
 {
@@ -71,6 +74,38 @@ class PHG4TpcElectronDrift : public SubsysReco, public PHParameterInterface
   //! setup TPC distortion
   void setTpcDistortion(PHG4TpcDistortion *);
 
+  //!@name deterministic drift from a PHGarfield forward-transport LUT
+  //@{
+  /*!
+   * Replace the nominal straight drift by the deterministic PHGarfield
+   * transport stored in a schema-9 LUT (PHGarfieldForwardMapGenerator).
+   * The LUT gives the endpoint at the readout plane and the absolute drift
+   * time; diffusion and the added smearing are applied on top. Exclusive with
+   * setTpcDistortion. The LUT geometry, TPC placement, drift velocity and
+   * magnetic field are checked against this job at InitRun.
+   */
+  void setGarfieldForwardLut(const std::string &filename) { m_garfieldLutFilename = filename; }
+  const std::string &getGarfieldForwardLut() const { return m_garfieldLutFilename; }
+
+  //! handling of noncertified LUT leaves (default: direct Garfield fallback)
+  void set_garfield_lut_noncertified_policy(PHG4TpcGarfieldLut::NonCertifiedPolicy policy) { m_garfieldLutPolicy = policy; }
+
+  //! Euler step of the direct fallback in ns; <= 0 uses the LUT integration step
+  void set_garfield_lut_direct_step_ns(double value) { m_garfieldLutDirectStepNs = value; }
+
+  //! check MD5 of the gas/field payloads used by the direct fallback (default true)
+  void set_garfield_lut_verify_payloads(bool value) { m_garfieldLutVerifyPayloads = value; }
+
+  //! maximum fractional mismatch of LUT and runtime drift velocity and timing (default 0.02)
+  void set_garfield_lut_max_time_mismatch(double value) { m_garfieldLutMaxTimeMismatch = value; }
+
+  //! abort when the Geant magnetic field differs from the LUT field (default true)
+  void set_garfield_lut_require_field_match(bool value) { m_garfieldLutRequireFieldMatch = value; }
+
+  //! LUT consumer, available after InitRun
+  const PHG4TpcGarfieldLut *getGarfieldForwardLutConsumer() const { return m_garfieldLut.get(); }
+  //@}
+
   //
   void set_flag_threshold_distortion(bool setflag, float setthreshold);
 
@@ -88,6 +123,9 @@ class PHG4TpcElectronDrift : public SubsysReco, public PHParameterInterface
   ClusHitsVerbosev1 *mClusHitsVerbose{nullptr};
 
  private:
+  int InitGarfieldLut(PHCompositeNode *topNode, const PHParameters *tpcparam, PHG4TpcGeom *layergeom);
+  static bool GarfieldLutFieldMatches(PHCompositeNode *topNode, const PHG4TpcGarfieldLut &lut, std::string &message);
+
   TrkrHitSetContainer *hitsetcontainer{nullptr};
   TrkrHitTruthAssoc *hittruthassoc{nullptr};
   TrkrTruthTrackContainer *truthtracks{nullptr};
@@ -151,6 +189,20 @@ class PHG4TpcElectronDrift : public SubsysReco, public PHParameterInterface
   std::unique_ptr<PHG4TpcPadPlane> padplane;
   std::unique_ptr<PHG4TpcDistortion> m_distortionMap;
   std::unique_ptr<TpcPrimaryIonizationModel> m_primaryIonizationModel;
+
+  // PHGarfield forward-transport LUT
+  std::string m_garfieldLutFilename;
+  PHG4TpcGarfieldLut::NonCertifiedPolicy m_garfieldLutPolicy{PHG4TpcGarfieldLut::NonCertifiedPolicy::DirectFallback};
+  double m_garfieldLutDirectStepNs{0.};
+  double m_garfieldLutMaxTimeMismatch{0.02};
+  bool m_garfieldLutVerifyPayloads{true};
+  bool m_garfieldLutRequireFieldMatch{true};
+  std::unique_ptr<PHG4TpcGarfieldLut> m_garfieldLut;
+  unsigned long long m_garfieldLutElectronsReached{0};
+  unsigned long long m_garfieldLutElectronsLost{0};
+  unsigned long long m_garfieldLutElectronsDiscarded{0};
+  unsigned long long m_garfieldLutElectronsOutside{0};
+  unsigned long long m_garfieldLutElectronsOutOfTime{0};
   std::unique_ptr<TFile> m_outf;
   std::unique_ptr<TFile> EDrift_outf;
 
