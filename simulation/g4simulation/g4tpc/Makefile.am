@@ -15,18 +15,24 @@ AM_CPPFLAGS = \
 
 AM_LDFLAGS = \
   -L$(libdir) \
-  -L$(OFFLINE_MAIN)/lib
+  -L$(OFFLINE_MAIN)/lib \
+  -L$(OFFLINE_MAIN)/lib64
 
 libg4tpc_la_LIBADD = \
   -lphool \
   -lcdbobjects \
+  -lffamodules \
   -lg4detectors \
   -lg4tracking_io \
+  -lphfield \
+  -lphfield_io \
   -lphg4hit \
   -lphparameter \
+  -lPHGarfield \
   -ltrack \
   -ltrackbase_historic_io \
-  -ltpc_io
+  -ltpc_io \
+  -lTpcForwardTransport
 
 pkginclude_HEADERS = \
   PHG4TpcCentralMembrane.h \
@@ -36,6 +42,7 @@ pkginclude_HEADERS = \
   PHG4TpcDistortion.h \
   PHG4TpcElectronDrift.h \
   PHG4TpcEndCapSubsystem.h \
+  PHG4TpcGarfieldLut.h \
   PHG4TpcPadBaselineShift.h \
   PHG4TpcPadPlane.h \
   PHG4TpcPadPlaneReadout.h \
@@ -57,6 +64,7 @@ libg4tpc_la_SOURCES = \
   PHG4TpcEndCapDisplayAction.cc \
   PHG4TpcEndCapSteppingAction.cc \
   PHG4TpcEndCapSubsystem.cc \
+  PHG4TpcGarfieldLut.cc \
   PHG4TpcPadBaselineShift.cc \
   PHG4TpcPadPlane.cc \
   PHG4TpcPadPlaneReadout.cc \

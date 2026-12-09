@@ -3,6 +3,7 @@
 
 #include "PHG4TpcElectronDrift.h"
 #include "PHG4TpcDistortion.h"
+#include "PHG4TpcGarfieldLut.h"
 #include "PHG4TpcPadPlane.h"  // for PHG4TpcPadPlane
 #include "TpcClusterBuilder.h"
 #include "TpcPrimaryIonizationModel.h"
@@ -37,6 +38,13 @@
 
 #include <pdbcalbase/PdbParameterMapContainer.h>
 
+#include <phfield/PHFieldConfig.h>
+#include <phfield/PHFieldUtility.h>
+
+#include <tpcforwardtransport/PHGarfieldForwardMap.h>  // PayloadMd5
+
+#include <ffamodules/CDBInterface.h>
+
 #include <fun4all/Fun4AllReturnCodes.h>
 #include <fun4all/Fun4AllServer.h>
 #include <fun4all/SubsysReco.h>  // for SubsysReco
@@ -65,7 +73,10 @@
 #include <cmath>    // for sqrt, abs, NAN
 #include <cstdlib>  // for exit
 #include <exception>
+#include <filesystem>
 #include <format>
+#include <limits>
+#include <sstream>
 #include <iostream>
 #include <map>      // for _Rb_tree_cons...
 #include <utility>  // for pair
@@ -366,6 +377,16 @@ int PHG4TpcElectronDrift::InitRun(PHCompositeNode *topNode)
   max_time = layergeom->get_max_driftlength() / layergeom->get_drift_velocity_sim() + layergeom->get_extended_readout_time();
   min_active_radius = get_double_param("min_active_radius");
   max_active_radius = get_double_param("max_active_radius");
+
+  // deterministic PHGarfield transport from a forward LUT
+  m_garfieldLut.reset();
+  if (!m_garfieldLutFilename.empty())
+  {
+    if (InitGarfieldLut(topNode, tpcparam, layergeom) != Fun4AllReturnCodes::EVENT_OK)
+    {
+      return Fun4AllReturnCodes::ABORTRUN;
+    }
+  }
 
   if (Verbosity() > 0)
   {
@@ -737,6 +758,12 @@ int PHG4TpcElectronDrift::process_event(PHCompositeNode *topNode)
     unsigned int ionization_source = 0;
     unsigned int cluster_electrons_remaining = 0;
     double f = 0.0;
+
+    // All electrons of one primary cluster share their creation point, so the
+    // deterministic LUT transport is evaluated once per ionization source.
+    constexpr unsigned int no_lut_source = std::numeric_limits<unsigned int>::max();
+    unsigned int lut_source = no_lut_source;
+    PHG4TpcGarfieldLut::Sample lut_sample;
     for (unsigned int i = 0;
          ionization_source < n_ionization_sources ||
          cluster_electrons_remaining > 0;
@@ -784,24 +811,68 @@ int PHG4TpcElectronDrift::process_event(PHCompositeNode *topNode)
         side = 1;
       }
 
+      // Deterministic PHGarfield transport (LUT). Lost, discarded and
+      // out-of-volume sources do not reach the readout plane.
+      if (m_garfieldLut)
+      {
+        if (lut_source != ionization_source)
+        {
+          lut_sample = m_garfieldLut->query(x_start, y_start, z_start);
+          lut_source = ionization_source;
+        }
+        switch (lut_sample.status)
+        {
+        case PHG4TpcGarfieldLut::Status::Reached:
+          break;
+        case PHG4TpcGarfieldLut::Status::Lost:
+          ++m_garfieldLutElectronsLost;
+          ++notReachingReadout;
+          continue;
+        case PHG4TpcGarfieldLut::Status::PolicyDiscard:
+          ++m_garfieldLutElectronsDiscarded;
+          ++notReachingReadout;
+          continue;
+        case PHG4TpcGarfieldLut::Status::Outside:
+          ++m_garfieldLutElectronsOutside;
+          ++notReachingReadout;
+          continue;
+        case PHG4TpcGarfieldLut::Status::Error:
+          std::cout << PHWHERE << " invalid PHGarfield LUT transport for the source at (x,y,z)=("
+                    << x_start << ", " << y_start << ", " << z_start << ") cm in TPC-envelope coordinates."
+                    << " Aborting run." << std::endl;
+          return Fun4AllReturnCodes::ABORTRUN;
+        }
+      }
+
+      // Diffusion uses the drift length to the readout plane. A LUT source can
+      // lie on the readout plane within roundoff; keep its length nonnegative.
+      const double nominal_drift_length = tpc_length / 2. - std::abs(z_start);
+      const double drift_length = m_garfieldLut ? std::max(0., nominal_drift_length) : nominal_drift_length;
+
       // The diffusion coefficient specifies the Gaussian width in each
       // transverse axis. A Gaussian radius at a random angle would give
       // x and y widths smaller by sqrt(2), with non-Gaussian distributions.
-      const double transverse_sigma = diffusion_trans * std::sqrt(tpc_length / 2. - std::abs(z_start));
+      const double transverse_sigma = diffusion_trans * std::sqrt(drift_length);
       const double diffusion_x = gsl_ran_gaussian(RandomGenerator.get(), transverse_sigma);
       const double diffusion_y = gsl_ran_gaussian(RandomGenerator.get(), transverse_sigma);
       const double added_smear_x = gsl_ran_gaussian(RandomGenerator.get(), added_smear_sigma_trans);
       const double added_smear_y = gsl_ran_gaussian(RandomGenerator.get(), added_smear_sigma_trans);
 
-      const double t_path = (tpc_length / 2. - std::abs(z_start)) / layergeom->get_drift_velocity_sim();
-      const double t_sigma = diffusion_long * sqrt(tpc_length / 2. - std::abs(z_start)) / layergeom->get_drift_velocity_sim();
+      // The LUT supplies the absolute Garfield drift duration; otherwise the
+      // nominal PHG4 drift velocity is used.
+      const double t_path = m_garfieldLut ? lut_sample.drift_time_ns : drift_length / layergeom->get_drift_velocity_sim();
+      const double t_sigma = diffusion_long * std::sqrt(drift_length) / layergeom->get_drift_velocity_sim();
       const double rantime =
           gsl_ran_gaussian(RandomGenerator.get(), t_sigma) +
-	gsl_ran_gaussian(RandomGenerator.get(), added_smear_sigma_long) / layergeom->get_drift_velocity_sim();
+          gsl_ran_gaussian(RandomGenerator.get(), added_smear_sigma_long) / layergeom->get_drift_velocity_sim();
       double t_final = t_start + t_path + rantime;
 
       if (t_final < min_time || t_final > max_time)
       {
+        if (m_garfieldLut)
+        {
+          ++m_garfieldLutElectronsOutOfTime;
+        }
         continue;
       }
 
@@ -831,7 +902,33 @@ int PHG4TpcElectronDrift::process_event(PHCompositeNode *topNode)
         deltarnodist->Fill(radstart, rad_final - radstart);
       }
 
-      if (m_distortionMap)
+      if (m_garfieldLut)
+      {
+        // Deterministic endpoint at the readout plane, then the same diffusion
+        // and smearing displacement as in the nominal drift.
+        const double rad_lut = radstart + lut_sample.delta_r_cm;
+        const double phi_lut = phistart + (radstart > 0. ? lut_sample.delta_rphi_cm / radstart : 0.);
+        x_final = rad_lut * std::cos(phi_lut) + diffusion_x + added_smear_x;
+        y_final = rad_lut * std::sin(phi_lut) + diffusion_y + added_smear_y;
+        rad_final = std::sqrt(square(x_final) + square(y_final));
+        phi_final = std::atan2(y_final, x_final);
+        ++m_garfieldLutElectronsReached;
+
+        if (do_ElectronDriftQAHistos)
+        {
+          deltarnodiff->Fill(radstart, lut_sample.delta_r_cm);
+          deltaphinodiff->Fill(phistart, phi_lut - phistart);
+          deltaphivsRnodiff->Fill(radstart, phi_lut - phistart);
+          deltaRphinodiff->Fill(radstart, lut_sample.delta_rphi_cm);
+          hitmapstart->Fill(x_start, y_start);
+          hitmapend->Fill(x_final, y_final);
+          hitmapstart_z->Fill(z_start, radstart);
+          hitmapend_z->Fill(z_final, rad_final);
+          deltar->Fill(radstart, rad_final - radstart);
+          deltaphi->Fill(phistart, std::remainder(phi_final - phistart, 2. * M_PI));
+        }
+      }
+      else if (m_distortionMap)
       {
         // zhangcanyu
         const double reaches = m_distortionMap->get_reaches_readout(radstart, phistart, z_start);
@@ -1043,6 +1140,16 @@ int PHG4TpcElectronDrift::process_event(PHCompositeNode *topNode)
 
 int PHG4TpcElectronDrift::End(PHCompositeNode * /*topNode*/)
 {
+  if (m_garfieldLut)
+  {
+    std::cout << Name() << ": PHGarfield LUT drift - electrons reached " << m_garfieldLutElectronsReached
+              << ", physically lost " << m_garfieldLutElectronsLost
+              << ", policy discards " << m_garfieldLutElectronsDiscarded
+              << ", outside gas volume " << m_garfieldLutElectronsOutside
+              << ", outside time window " << m_garfieldLutElectronsOutOfTime << std::endl;
+    m_garfieldLut->print_summary(std::cout);
+  }
+
   if (Verbosity() > 0)
   {
     assert(m_outf);
@@ -1142,4 +1249,179 @@ void PHG4TpcElectronDrift::set_flag_threshold_distortion(bool setflag, float set
             << std::endl;
   do_getReachReadout = setflag;
   thresholdforreachesreadout = setthreshold;
+}
+
+//_____________________________________________________________
+int PHG4TpcElectronDrift::InitGarfieldLut(PHCompositeNode *topNode, const PHParameters *tpcparam, PHG4TpcGeom *layergeom)
+{
+  if (m_distortionMap)
+  {
+    std::cout << PHWHERE << " the PHGarfield forward LUT replaces the static/time-ordered distortion maps;"
+              << " configure only one of them. Aborting run." << std::endl;
+    return Fun4AllReturnCodes::ABORTRUN;
+  }
+  if (!std::isfinite(m_garfieldLutMaxTimeMismatch) || m_garfieldLutMaxTimeMismatch < 0.)
+  {
+    std::cout << PHWHERE << " invalid PHGarfield LUT time-mismatch tolerance " << m_garfieldLutMaxTimeMismatch
+              << ". Aborting run." << std::endl;
+    return Fun4AllReturnCodes::ABORTRUN;
+  }
+
+  auto lut = std::make_unique<PHG4TpcGarfieldLut>();
+  lut->set_filename(m_garfieldLutFilename);
+  lut->set_noncertified_policy(m_garfieldLutPolicy);
+  lut->set_direct_step_ns(m_garfieldLutDirectStepNs);
+  lut->set_verify_payloads(m_garfieldLutVerifyPayloads);
+  lut->Verbosity(Verbosity());
+  std::ostringstream error;
+  if (!lut->Init(error))
+  {
+    std::cout << PHWHERE << " cannot use the PHGarfield forward LUT " << m_garfieldLutFilename << ":\n"
+              << error.str() << "Aborting run." << std::endl;
+    return Fun4AllReturnCodes::ABORTRUN;
+  }
+  lut->print_configuration(std::cout);
+  const auto &m = lut->metadata();
+
+  // The LUT is valid only for the detector geometry it was generated for.
+  constexpr double length_tolerance_cm = 1.0e-6;
+  constexpr double angle_tolerance_rad = 1.0e-9;
+  std::ostringstream mismatch;
+  const auto check = [&mismatch](const char *what, double lut_value, double job_value, double tolerance)
+  {
+    if (!std::isfinite(job_value) || std::abs(lut_value - job_value) > tolerance)
+    {
+      mismatch << "  " << what << ": LUT " << lut_value << ", this job " << job_value << '\n';
+    }
+  };
+  check("readout plane |z| [cm]", m.readout_abs_z_cm, tpc_length / 2., length_tolerance_cm);
+  check("central-membrane half-width [cm]", m.central_membrane_half_width_cm, layergeom->get_CM_halfwidth(), length_tolerance_cm);
+  if (tpcparam->exist_double_param("gas_inner_radius"))
+  {
+    check("gas inner radius [cm]", m.gas_inner_radius_cm, tpcparam->get_double_param("gas_inner_radius"), length_tolerance_cm);
+  }
+  if (tpcparam->exist_double_param("gas_outer_radius"))
+  {
+    check("gas outer radius [cm]", m.gas_outer_radius_cm, tpcparam->get_double_param("gas_outer_radius"), length_tolerance_cm);
+  }
+  check("TPC place x [cm]", m.tpc_place_x_cm, layergeom->get_place_x(), length_tolerance_cm);
+  check("TPC place y [cm]", m.tpc_place_y_cm, layergeom->get_place_y(), length_tolerance_cm);
+  check("TPC place z [cm]", m.tpc_place_z_cm, layergeom->get_place_z(), length_tolerance_cm);
+  check("TPC rotation x [rad]", m.tpc_rotation_x_rad, layergeom->get_rot_x(), angle_tolerance_rad);
+  check("TPC rotation y [rad]", m.tpc_rotation_y_rad, layergeom->get_rot_y(), angle_tolerance_rad);
+  check("TPC rotation z [rad]", m.tpc_rotation_z_rad, layergeom->get_rot_z(), angle_tolerance_rad);
+  if (!mismatch.str().empty())
+  {
+    std::cout << PHWHERE << " the PHGarfield forward LUT was generated for a different TPC geometry:\n"
+              << mismatch.str()
+              << "  (TPC placement follows G4TPC::tpc_survey_position; generate the LUT with the matching"
+              << " --tpc-place-*/--tpc-rotation-* options.) Aborting run." << std::endl;
+    return Fun4AllReturnCodes::ABORTRUN;
+  }
+
+  // The LUT drift time must be consistent with the PHG4 clock calibration.
+  const double drift_velocity = layergeom->get_drift_velocity_sim();
+  const double velocity_mismatch = std::abs(m.nominal_phg4_drift_velocity_cm_per_ns - drift_velocity) / drift_velocity;
+  if (!std::isfinite(velocity_mismatch) || velocity_mismatch > m_garfieldLutMaxTimeMismatch)
+  {
+    std::cout << PHWHERE << " the PHGarfield forward LUT was generated for the PHG4 drift velocity "
+              << m.nominal_phg4_drift_velocity_cm_per_ns << " cm/ns; this job uses " << drift_velocity
+              << " cm/ns (fractional mismatch " << velocity_mismatch << ", allowed " << m_garfieldLutMaxTimeMismatch
+              << "). Aborting run." << std::endl;
+    return Fun4AllReturnCodes::ABORTRUN;
+  }
+  if (!std::isfinite(m.scale_zero_maximum_time_mismatch) || m.scale_zero_maximum_time_mismatch > m_garfieldLutMaxTimeMismatch)
+  {
+    std::cout << PHWHERE << " the undistorted Garfield drift time of the LUT differs from the PHG4 nominal time by "
+              << m.scale_zero_maximum_time_mismatch << " (allowed " << m_garfieldLutMaxTimeMismatch
+              << "). Aborting run." << std::endl;
+    return Fun4AllReturnCodes::ABORTRUN;
+  }
+
+  // The electron trajectories depend on the magnetic field used by Geant.
+  std::string field_message;
+  if (!GarfieldLutFieldMatches(topNode, *lut, field_message))
+  {
+    if (m_garfieldLutRequireFieldMatch)
+    {
+      std::cout << PHWHERE << " magnetic field mismatch with the PHGarfield forward LUT: " << field_message
+                << ". Aborting run (set_garfield_lut_require_field_match(false) to only warn)." << std::endl;
+      return Fun4AllReturnCodes::ABORTRUN;
+    }
+    std::cout << PHWHERE << " WARNING: magnetic field mismatch with the PHGarfield forward LUT: "
+              << field_message << std::endl;
+  }
+
+  m_garfieldLutElectronsReached = 0;
+  m_garfieldLutElectronsLost = 0;
+  m_garfieldLutElectronsDiscarded = 0;
+  m_garfieldLutElectronsOutside = 0;
+  m_garfieldLutElectronsOutOfTime = 0;
+  m_garfieldLut = std::move(lut);
+  return Fun4AllReturnCodes::EVENT_OK;
+}
+
+//_____________________________________________________________
+bool PHG4TpcElectronDrift::GarfieldLutFieldMatches(PHCompositeNode *topNode, const PHG4TpcGarfieldLut &lut, std::string &message)
+{
+  const auto &m = lut.metadata();
+  const auto *config = findNode::getClass<PHFieldConfig>(topNode, PHFieldUtility::GetDSTConfigNodeName());
+  if (!config)
+  {
+    message = "no " + PHFieldUtility::GetDSTConfigNodeName() + " node, the Geant field cannot be verified";
+    return false;
+  }
+
+  const auto type = config->get_field_config();
+  if (type == PHFieldConfig::kFieldUniform)
+  {
+    const double bz = config->get_field_mag_z();
+    if (std::isfinite(bz) && bz == 0. && m.zero_magnetic_field)
+    {
+      return true;
+    }
+    message = std::format("Geant uses a uniform field Bz={} T, the LUT {}", bz,
+                          m.zero_magnetic_field ? std::string("B=0") : "the map " + m.magnetic_field_map);
+    return false;
+  }
+  if (m.zero_magnetic_field)
+  {
+    message = "the LUT was generated with B=0, Geant uses the map " + config->get_filename();
+    return false;
+  }
+  if (type != PHFieldConfig::Field3DCartesian && type != PHFieldConfig::FieldInterpolated)
+  {
+    message = "Geant field type '" + config->get_field_config_description() +
+              "' is not the Cartesian 3D map used by the LUT";
+    return false;
+  }
+
+  // The field configuration may hold a CDB domain instead of a path.
+  std::string path = config->get_filename();
+  std::error_code filesystem_error;
+  if (!std::filesystem::is_regular_file(path, filesystem_error))
+  {
+    const auto url = CDBInterface::instance()->getUrl(path);
+    if (!url.empty())
+    {
+      path = url;
+    }
+  }
+  const auto md5 = PHGarfieldForwardMap::PayloadMd5(path);
+  std::ostringstream text;
+  bool ok = true;
+  if (md5.empty() || m.magnetic_field_map_md5.empty() || md5 != m.magnetic_field_map_md5)
+  {
+    ok = false;
+    text << "Geant map " << path << " (MD5 '" << md5 << "') differs from the LUT map " << m.magnetic_field_map
+         << " (MD5 '" << m.magnetic_field_map_md5 << "')";
+  }
+  const double scale = config->get_magfield_rescale();
+  if (!std::isfinite(scale) || std::abs(scale - m.magnetic_field_scale) > 1.e-9 * std::max(1., std::abs(scale)))
+  {
+    text << (ok ? "" : "; ") << "Geant field scale " << scale << ", LUT scale " << m.magnetic_field_scale;
+    ok = false;
+  }
+  message = text.str();
+  return ok;
 }
