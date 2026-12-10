@@ -156,6 +156,12 @@ void PHG4TpcSubsystem::SetDefaultParameters()
   // for the optional primary-cluster response in PHG4TpcElectronDrift.
   // Electrons and positrons continue to use the energy-deposit response.
   set_default_int_param("use_primary_cluster_ionization", 0);
+  // Optional beta*gamma dependence of the primary-cluster density (Bethe-Bloch
+  // shape normalized to 1 at minimum ionization). The stored path length is
+  // then the ionization-equivalent path length. Off by default.
+  set_default_int_param("primary_cluster_betagamma_scaling", 0);
+  set_default_double_param("primary_cluster_bb_mean_excitation_ev", 130.);  // sets 1/beta^2 vs log balance
+  set_default_double_param("primary_cluster_bb_plateau_betagamma", 1000.);  // simple density-effect plateau
 
   // material budget:
   // Cu (all layers): 0.5 oz cu per square foot, 1oz == 0.0347mm --> 0.5 oz ==  0.00347cm/2.

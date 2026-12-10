@@ -71,8 +71,14 @@ namespace
 }  // namespace
 
 TpcPrimaryIonizationModel::TpcPrimaryIonizationModel(
-    const GasFractions &fractions)
+    const GasFractions &fractions, const unsigned int max_cluster_size)
+  : m_maxClusterSize(max_cluster_size)
 {
+  if (m_maxClusterSize < 1 || m_maxClusterSize > maximum_cluster_size)
+  {
+    throw std::invalid_argument(
+        "TPC primary-ionization maximum cluster size must be in [1, 384]");
+  }
   const std::array<double, 3> values = {
       fractions.argon, fractions.cf4, fractions.isobutane};
   for (const double fraction : values)
@@ -129,6 +135,32 @@ TpcPrimaryIonizationModel::TpcPrimaryIonizationModel(
     m_clusterSizeCdf[size] = cumulative_probability;
   }
   m_clusterSizeCdf[maximum_cluster_size] = 1.0;
+
+  // optional truncation of the delta-electron tail (renormalized)
+  if (m_maxClusterSize < maximum_cluster_size)
+  {
+    const double full_mean = mean_cluster_size();
+    const double kept = m_clusterSizeCdf[m_maxClusterSize];
+    if (!(kept > 0.0))
+    {
+      throw std::logic_error("TPC primary-ionization truncation removes every cluster size");
+    }
+    double kept_charge = 0.0;
+    double previous_cdf = 0.0;
+    for (unsigned int size = 1; size <= m_maxClusterSize; ++size)
+    {
+      kept_charge += static_cast<double>(size) * (m_clusterSizeCdf[size] - previous_cdf);
+      previous_cdf = m_clusterSizeCdf[size];
+    }
+    m_truncatedChargeFraction = 1.0 - kept_charge / full_mean;
+    // the removed clusters are the ones Geant4 now produces as delta electrons:
+    // drop them from the cluster density and keep the size distribution of the rest
+    m_primaryClustersPerCm *= kept;
+    for (unsigned int size = 1; size <= maximum_cluster_size; ++size)
+    {
+      m_clusterSizeCdf[size] = (size < m_maxClusterSize) ? m_clusterSizeCdf[size] / kept : 1.0;
+    }
+  }
 }
 
 double TpcPrimaryIonizationModel::mean_primary_clusters(
@@ -157,6 +189,50 @@ unsigned int TpcPrimaryIonizationModel::sample_cluster_size(
       uniform_01);
   return static_cast<unsigned int>(
       std::distance(m_clusterSizeCdf.begin(), found));
+}
+
+TpcPrimaryIonizationModel::BetheBlochScaling::BetheBlochScaling(
+    const double mean_excitation_ev, const double plateau_betagamma)
+  : m_logConst(2.0 * 0.51099895e6 / mean_excitation_ev)
+  , m_plateau(plateau_betagamma)
+{
+  if (!std::isfinite(mean_excitation_ev) || mean_excitation_ev <= 0.0 ||
+      !std::isfinite(plateau_betagamma) || plateau_betagamma <= 10.0)
+  {
+    throw std::invalid_argument(
+        "TPC primary-cluster beta*gamma scaling: need I > 0 eV and plateau beta*gamma > 10");
+  }
+  // locate the minimum of the shape (logarithmic scan, then refine)
+  double best_bg = 3.5;
+  double best = shape(best_bg);
+  for (double lbg = 0.0; lbg <= 2.0; lbg += 0.001)
+  {
+    const double bg = std::pow(10.0, lbg);
+    const double v = shape(bg);
+    if (v < best)
+    {
+      best = v;
+      best_bg = bg;
+    }
+  }
+  m_norm = best;
+  m_bgAtMinimum = best_bg;
+}
+
+double TpcPrimaryIonizationModel::BetheBlochScaling::shape(const double betagamma) const
+{
+  const double bg = std::clamp(betagamma, minimum_betagamma_limit, m_plateau);
+  const double beta2 = bg * bg / (1.0 + bg * bg);
+  return (std::log(m_logConst * bg * bg) - beta2) / beta2;
+}
+
+double TpcPrimaryIonizationModel::BetheBlochScaling::factor(const double betagamma) const
+{
+  if (!std::isfinite(betagamma) || betagamma <= 0.0)
+  {
+    return maximum_factor;
+  }
+  return std::min(shape(betagamma) / m_norm, maximum_factor);
 }
 
 double TpcPrimaryIonizationModel::mean_cluster_size() const

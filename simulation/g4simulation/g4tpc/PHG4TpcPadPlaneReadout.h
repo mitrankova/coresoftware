@@ -90,7 +90,6 @@ class PHG4TpcPadPlaneReadout : public PHG4TpcPadPlane
   static const int NRSectors {3};
 
   double sigmaT {std::numeric_limits<double>::quiet_NaN()};
-  std::array<double, 2> sigmaL{};
   double phi_bin_width{};
 
   int NTBins {std::numeric_limits<int>::max()};
@@ -106,7 +105,7 @@ class PHG4TpcPadPlaneReadout : public PHG4TpcPadPlane
   // gaussian sampling
   static constexpr double _nsigmas {5};
 
-  double Ts {55.0}; // SAMPA v5 peaking time
+  double Ts {55.0}; // SAMPA peaking time [ns], parameter sampa_peaking_time
 
   double averageGEMGain {std::numeric_limits<double>::quiet_NaN()};
   double polyaTheta {std::numeric_limits<double>::quiet_NaN()};

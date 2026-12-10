@@ -40,7 +40,7 @@ class TpcClusterBuilder;
 class PHG4TpcGeomContainer;
 class ClusHitsVerbose;
 class ActsGeometry;
-class TpcPrimaryIonizationModel;
+class TpcPrimaryIonizationModel;  // noinst header: keep it out of this installed header
 class PHG4TpcGeom;
 class PHParameters;
 
@@ -189,6 +189,12 @@ class PHG4TpcElectronDrift : public SubsysReco, public PHParameterInterface
   std::unique_ptr<PHG4TpcPadPlane> padplane;
   std::unique_ptr<PHG4TpcDistortion> m_distortionMap;
   std::unique_ptr<TpcPrimaryIonizationModel> m_primaryIonizationModel;
+  std::array<double, 3> m_gasFractions{};  // Ar, CF4, isobutane
+  double m_ionization_w_ev{std::numeric_limits<double>::quiet_NaN()};
+  bool m_resolve_max_cluster_size{false};
+  std::string m_tpcGasMaterialName{"sPHENIX_TPC_Gas"};  // PHG4TpcDetector
+  int BuildPrimaryIonizationModel(unsigned int max_cluster_size);
+  int ResolveMaxClusterSizeFromGeant();
 
   // PHGarfield forward-transport LUT
   std::string m_garfieldLutFilename;

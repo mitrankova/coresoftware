@@ -1,6 +1,8 @@
 #ifndef G4TPC_PHG4VTPCSTEPPINGACTION_H
 #define G4TPC_PHG4VTPCSTEPPINGACTION_H
 
+#include "TpcPrimaryIonizationModel.h"
+
 #include <g4main/PHG4SteppingAction.h>
 
 #include <string>
@@ -53,6 +55,9 @@ class PHG4TpcSteppingAction : public PHG4SteppingAction
   int m_IsBlackHoleFlag{0};
   int m_UsePrimaryClusterIonization{0};
   int m_UseG4StepsFlag{0};
+
+  //! optional beta*gamma dependence of the primary-cluster density (see TpcPrimaryIonizationModel)
+  TpcPrimaryIonizationModel::BetheBlochScaling *m_BetheBloch{nullptr};
 
   std::string m_HitNodeName;
   std::string m_AbsorberNodeName;

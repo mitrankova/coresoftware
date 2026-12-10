@@ -23,6 +23,7 @@
 #include <Geant4/G4StepPoint.hh>   // for G4StepPoint
 #include <Geant4/G4StepStatus.hh>  // for fGeomBoundary, fPostSt...
 #include <Geant4/G4String.hh>      // for G4String
+#include <Geant4/G4PhysicalConstants.hh>  // for eplus
 #include <Geant4/G4SystemOfUnits.hh>
 #include <Geant4/G4ThreeVector.hh>            // for G4ThreeVector
 #include <Geant4/G4TouchableHandle.hh>        // for G4TouchableHandle
@@ -54,6 +55,21 @@ PHG4TpcSteppingAction::PHG4TpcSteppingAction(PHG4TpcDetector* detector, const PH
     m_UseG4StepsFlag = 1;
   }
   SetName(m_Detector->GetName());
+
+  if (m_UsePrimaryClusterIonization > 0 &&
+      m_Params->exist_int_param("primary_cluster_betagamma_scaling") &&
+      m_Params->get_int_param("primary_cluster_betagamma_scaling") > 0)
+  {
+    m_BetheBloch = new TpcPrimaryIonizationModel::BetheBlochScaling(
+        m_Params->get_double_param("primary_cluster_bb_mean_excitation_ev"),
+        m_Params->get_double_param("primary_cluster_bb_plateau_betagamma"));
+    std::cout << GetName() << ": primary-cluster density scaled with beta*gamma (Bethe-Bloch shape, I = "
+              << m_Params->get_double_param("primary_cluster_bb_mean_excitation_ev") << " eV, plateau beta*gamma = "
+              << m_Params->get_double_param("primary_cluster_bb_plateau_betagamma") << ", minimum at beta*gamma = "
+              << m_BetheBloch->minimum_betagamma() << "); factor 1 there, "
+              << m_BetheBloch->factor(1.0) << " at beta*gamma 1, " << m_BetheBloch->factor(0.5) << " at 0.5, "
+              << m_BetheBloch->factor(30.0) << " at 30" << std::endl;
+  }
 }
 
 PHG4TpcSteppingAction::~PHG4TpcSteppingAction()
@@ -63,6 +79,7 @@ PHG4TpcSteppingAction::~PHG4TpcSteppingAction()
   // if the last hit was saved, hit is a nullptr pointer which are
   // legal to delete (it results in a no operation)
   delete m_Hit;
+  delete m_BetheBloch;
 }
 //____________________________________________________________________________..
 bool PHG4TpcSteppingAction::UserSteppingAction(const G4Step* aStep, bool /*was_used*/)
@@ -244,10 +261,23 @@ bool PHG4TpcSteppingAction::UserSteppingAction(const G4Step* aStep, bool /*was_u
 
     if (m_UsePrimaryClusterIonization > 0 && whichactive > 0)
     {
-      m_Hit->set_path_length(
-          primary_cluster_eligible_step
-              ? static_cast<float>(aStep->GetStepLength() / cm)
-              : 0.F);
+      double path_length_cm = primary_cluster_eligible_step ? aStep->GetStepLength() / cm : 0.;
+      if (primary_cluster_eligible_step && m_BetheBloch)
+      {
+        // Ionization-equivalent path length: the step length times the
+        // Bethe-Bloch factor at the mean beta*gamma of the step and the charge
+        // squared. PHG4TpcElectronDrift turns it into primary clusters with
+        // the MIP-calibrated density, so minimum-ionizing particles are unchanged.
+        const G4ParticleDefinition* particle = aTrack->GetParticleDefinition();
+        const double mass = particle->GetPDGMass();
+        if (mass > 0.)
+        {
+          const double pmean = 0.5 * (prePoint->GetMomentum().mag() + postPoint->GetMomentum().mag());
+          const double z = particle->GetPDGCharge() / eplus;
+          path_length_cm *= z * z * m_BetheBloch->factor(pmean / mass);
+        }
+      }
+      m_Hit->set_path_length(static_cast<float>(path_length_cm));
     }
 
     // sum up the energy to get total deposited
