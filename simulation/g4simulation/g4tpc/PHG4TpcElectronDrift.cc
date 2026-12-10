@@ -75,6 +75,14 @@
 #include <exception>
 #include <filesystem>
 #include <format>
+#include <Geant4/G4Material.hh>
+#include <Geant4/G4MaterialCutsCouple.hh>
+#include <Geant4/G4ProductionCuts.hh>
+#include <Geant4/G4ProductionCutsTable.hh>
+#include <Geant4/G4SystemOfUnits.hh>
+
+#include <algorithm>
+#include <cmath>
 #include <limits>
 #include <sstream>
 #include <iostream>
@@ -325,33 +333,7 @@ int PHG4TpcElectronDrift::InitRun(PHCompositeNode *topNode)
       return Fun4AllReturnCodes::ABORTRUN;
     }
 
-    try
-    {
-      m_primaryIonizationModel =
-          std::make_unique<TpcPrimaryIonizationModel>(
-              TpcPrimaryIonizationModel::GasFractions{
-                  Ar_frac, CF4_frac, isobutane_frac});
-    }
-    catch (const std::exception &error)
-    {
-      std::cerr << Name()
-                << ": failed to configure the optional primary-cluster "
-                   "ionization model: "
-                << error.what() << std::endl;
-      return Fun4AllReturnCodes::ABORTRUN;
-    }
-
-    if (Verbosity() > 0)
-    {
-      std::cout
-          << Name()
-          << ": using path-length primary-cluster ionization for "
-             "non-electron charged particles; electrons and positrons use "
-             "the energy-deposit response; "
-          << m_primaryIonizationModel->primary_clusters_per_cm()
-          << " primary clusters/cm, mean cluster size "
-          << m_primaryIonizationModel->mean_cluster_size() << std::endl;
-    }
+    m_gasFractions = {Ar_frac, CF4_frac, isobutane_frac};
   }
 
   if (m_use_PDG_gas_params)
@@ -371,6 +353,28 @@ int PHG4TpcElectronDrift::InitRun(PHCompositeNode *topNode)
   double Tpc_dEdx = (Ne_dEdx * Ne_frac) + (Ar_dEdx * Ar_frac) + (CF4_dEdx * CF4_frac) + (N2_dEdx * N2_frac) + (isobutane_dEdx * isobutane_frac);
 
   electrons_per_gev = (Tpc_NTot / Tpc_dEdx) * 1e6;
+
+  if (m_use_primary_cluster_ionization)
+  {
+    // mean energy per ionization electron of the mixture, used to convert the
+    // Geant4 delta-electron production threshold into a maximum cluster size
+    m_ionization_w_ev = Tpc_dEdx * 1000. / Tpc_NTot;
+    const int max_size_param = get_int_param("primary_cluster_max_size");
+    m_resolve_max_cluster_size = (max_size_param == 0);
+    const unsigned int max_size = (max_size_param > 0)
+                                      ? static_cast<unsigned int>(std::min<int>(max_size_param, TpcPrimaryIonizationModel::maximum_cluster_size))
+                                      : TpcPrimaryIonizationModel::maximum_cluster_size;  // provisional when resolved from Geant4
+    if (BuildPrimaryIonizationModel(max_size) != Fun4AllReturnCodes::EVENT_OK)
+    {
+      return Fun4AllReturnCodes::ABORTRUN;
+    }
+    if (m_resolve_max_cluster_size)
+    {
+      std::cout << Name() << ": the maximum primary-cluster size will be set from the Geant4 "
+                << "delta-electron production threshold in " << m_tpcGasMaterialName
+                << " at the first event (W = " << m_ionization_w_ev << " eV)" << std::endl;
+    }
+  }
 
   // min_time to max_time is the time window for accepting drifted electrons after the trigger
   min_time = 0.0;
@@ -486,6 +490,14 @@ int PHG4TpcElectronDrift::InitRun(PHCompositeNode *topNode)
 int PHG4TpcElectronDrift::process_event(PHCompositeNode *topNode)
 {
   truth_track = nullptr;  // track to which truth clusters are built
+
+  if (m_use_primary_cluster_ionization && m_resolve_max_cluster_size)
+  {
+    if (ResolveMaxClusterSizeFromGeant() != Fun4AllReturnCodes::EVENT_OK)
+    {
+      return Fun4AllReturnCodes::ABORTRUN;
+    }
+  }
 
   m_tGeometry = findNode::getClass<ActsGeometry>(topNode, "ActsGeometry");
   if (!m_tGeometry)
@@ -1194,6 +1206,75 @@ void PHG4TpcElectronDrift::set_seed(const unsigned int seed)
   gsl_rng_set(RandomGenerator.get(), seed);
 }
 
+int PHG4TpcElectronDrift::BuildPrimaryIonizationModel(const unsigned int max_cluster_size)
+{
+  try
+  {
+    m_primaryIonizationModel = std::make_unique<TpcPrimaryIonizationModel>(
+        TpcPrimaryIonizationModel::GasFractions{m_gasFractions[0], m_gasFractions[1], m_gasFractions[2]}, max_cluster_size);
+  }
+  catch (const std::exception &error)
+  {
+    std::cerr << Name()
+              << ": failed to configure the optional primary-cluster "
+                 "ionization model: "
+              << error.what() << std::endl;
+    return Fun4AllReturnCodes::ABORTRUN;
+  }
+  std::cout << Name()
+            << ": primary-cluster ionization for non-electron charged particles ("
+            << m_primaryIonizationModel->primary_clusters_per_cm() << " clusters/cm, mean cluster size "
+            << m_primaryIonizationModel->mean_cluster_size() << ", cluster sizes up to "
+            << m_primaryIonizationModel->max_cluster_size() << " electrons";
+  if (m_primaryIonizationModel->max_cluster_size() < TpcPrimaryIonizationModel::maximum_cluster_size)
+  {
+    std::cout << ", " << 100. * m_primaryIonizationModel->truncated_charge_fraction()
+              << "% of the table's charge left to Geant4 delta electrons";
+  }
+  std::cout << "); electrons and positrons use the energy-deposit response" << std::endl;
+  return Fun4AllReturnCodes::EVENT_OK;
+}
+
+int PHG4TpcElectronDrift::ResolveMaxClusterSizeFromGeant()
+{
+  // Geant4 builds its production-cut table when the run starts, so this is
+  // called at the first event, after PHG4Reco has run.
+  G4ProductionCutsTable *table = G4ProductionCutsTable::GetProductionCutsTable();
+  const std::vector<G4double> *electron_cuts = table ? table->GetEnergyCutsVector(idxG4ElectronCut) : nullptr;
+  double ecut_kev = std::numeric_limits<double>::max();
+  if (electron_cuts)
+  {
+    for (std::size_t i = 0; i < table->GetTableSize() && i < electron_cuts->size(); ++i)
+    {
+      const G4MaterialCutsCouple *couple = table->GetMaterialCutsCouple(static_cast<G4int>(i));
+      if (!couple || !couple->IsUsed() || !couple->GetMaterial())
+      {
+        continue;
+      }
+      const std::string &material_name = couple->GetMaterial()->GetName();  // G4String is a std::string
+      if (material_name == m_tpcGasMaterialName)
+      {
+        ecut_kev = std::min(ecut_kev, (*electron_cuts)[i] / keV);  // lowest cut if several regions
+      }
+    }
+  }
+  if (ecut_kev == std::numeric_limits<double>::max() || !(ecut_kev > 0.))
+  {
+    std::cerr << Name() << ": primary_cluster_max_size = 0 (from Geant4) but no production cut was found for "
+              << m_tpcGasMaterialName << ". Geant4 must run in this job; otherwise set primary_cluster_max_size "
+              << "explicitly (E_cut / W, W = " << m_ionization_w_ev << " eV)." << std::endl;
+    return Fun4AllReturnCodes::ABORTRUN;
+  }
+  const double nmax = std::floor(ecut_kev * 1000. / m_ionization_w_ev);
+  const unsigned int max_size = static_cast<unsigned int>(
+      std::clamp(nmax, 1., static_cast<double>(TpcPrimaryIonizationModel::maximum_cluster_size)));
+  std::cout << Name() << ": Geant4 delta-electron production threshold in " << m_tpcGasMaterialName
+            << " = " << ecut_kev << " keV -> maximum primary-cluster size " << max_size
+            << " electrons (W = " << m_ionization_w_ev << " eV)" << std::endl;
+  m_resolve_max_cluster_size = false;
+  return BuildPrimaryIonizationModel(max_size);
+}
+
 void PHG4TpcElectronDrift::SetDefaultParameters()
 {
   // longitudinal diffusion for 50:50 Ne:CF4 is 0.012, transverse is 0.004, drift velocity is 0.008
@@ -1215,6 +1296,12 @@ void PHG4TpcElectronDrift::SetDefaultParameters()
   // override them from the macro to get a different resolution
   set_default_double_param("added_smear_trans", 0.0);  // cm (used to be 0.085 before sims got better)
   set_default_double_param("added_smear_long", 0.0);   // cm (used to be 0.105 before sims got better)
+
+  // Primary-cluster model only: largest cluster size. 384 keeps the full
+  // measured table (master behaviour); 0 sets it from the Geant4 delta-electron
+  // production threshold in the TPC gas (E_cut / W) so that delta electrons are
+  // counted once; a positive value is used as given.
+  set_default_int_param("primary_cluster_max_size", TpcPrimaryIonizationModel::maximum_cluster_size);
 
   return;
 }
@@ -1281,7 +1368,7 @@ int PHG4TpcElectronDrift::InitGarfieldLut(PHCompositeNode *topNode, const PHPara
     return Fun4AllReturnCodes::ABORTRUN;
   }
   lut->print_configuration(std::cout);
-  const auto &m = lut->metadata();
+  const auto &meta = lut->metadata();
 
   // The LUT is valid only for the detector geometry it was generated for.
   constexpr double length_tolerance_cm = 1.0e-6;
@@ -1294,22 +1381,22 @@ int PHG4TpcElectronDrift::InitGarfieldLut(PHCompositeNode *topNode, const PHPara
       mismatch << "  " << what << ": LUT " << lut_value << ", this job " << job_value << '\n';
     }
   };
-  check("readout plane |z| [cm]", m.readout_abs_z_cm, tpc_length / 2., length_tolerance_cm);
-  check("central-membrane half-width [cm]", m.central_membrane_half_width_cm, layergeom->get_CM_halfwidth(), length_tolerance_cm);
+  check("readout plane |z| [cm]", meta.readout_abs_z_cm, tpc_length / 2., length_tolerance_cm);
+  check("central-membrane half-width [cm]", meta.central_membrane_half_width_cm, layergeom->get_CM_halfwidth(), length_tolerance_cm);
   if (tpcparam->exist_double_param("gas_inner_radius"))
   {
-    check("gas inner radius [cm]", m.gas_inner_radius_cm, tpcparam->get_double_param("gas_inner_radius"), length_tolerance_cm);
+    check("gas inner radius [cm]", meta.gas_inner_radius_cm, tpcparam->get_double_param("gas_inner_radius"), length_tolerance_cm);
   }
   if (tpcparam->exist_double_param("gas_outer_radius"))
   {
-    check("gas outer radius [cm]", m.gas_outer_radius_cm, tpcparam->get_double_param("gas_outer_radius"), length_tolerance_cm);
+    check("gas outer radius [cm]", meta.gas_outer_radius_cm, tpcparam->get_double_param("gas_outer_radius"), length_tolerance_cm);
   }
-  check("TPC place x [cm]", m.tpc_place_x_cm, layergeom->get_place_x(), length_tolerance_cm);
-  check("TPC place y [cm]", m.tpc_place_y_cm, layergeom->get_place_y(), length_tolerance_cm);
-  check("TPC place z [cm]", m.tpc_place_z_cm, layergeom->get_place_z(), length_tolerance_cm);
-  check("TPC rotation x [rad]", m.tpc_rotation_x_rad, layergeom->get_rot_x(), angle_tolerance_rad);
-  check("TPC rotation y [rad]", m.tpc_rotation_y_rad, layergeom->get_rot_y(), angle_tolerance_rad);
-  check("TPC rotation z [rad]", m.tpc_rotation_z_rad, layergeom->get_rot_z(), angle_tolerance_rad);
+  check("TPC place x [cm]", meta.tpc_place_x_cm, layergeom->get_place_x(), length_tolerance_cm);
+  check("TPC place y [cm]", meta.tpc_place_y_cm, layergeom->get_place_y(), length_tolerance_cm);
+  check("TPC place z [cm]", meta.tpc_place_z_cm, layergeom->get_place_z(), length_tolerance_cm);
+  check("TPC rotation x [rad]", meta.tpc_rotation_x_rad, layergeom->get_rot_x(), angle_tolerance_rad);
+  check("TPC rotation y [rad]", meta.tpc_rotation_y_rad, layergeom->get_rot_y(), angle_tolerance_rad);
+  check("TPC rotation z [rad]", meta.tpc_rotation_z_rad, layergeom->get_rot_z(), angle_tolerance_rad);
   if (!mismatch.str().empty())
   {
     std::cout << PHWHERE << " the PHGarfield forward LUT was generated for a different TPC geometry:\n"
@@ -1321,19 +1408,19 @@ int PHG4TpcElectronDrift::InitGarfieldLut(PHCompositeNode *topNode, const PHPara
 
   // The LUT drift time must be consistent with the PHG4 clock calibration.
   const double drift_velocity = layergeom->get_drift_velocity_sim();
-  const double velocity_mismatch = std::abs(m.nominal_phg4_drift_velocity_cm_per_ns - drift_velocity) / drift_velocity;
+  const double velocity_mismatch = std::abs(meta.nominal_phg4_drift_velocity_cm_per_ns - drift_velocity) / drift_velocity;
   if (!std::isfinite(velocity_mismatch) || velocity_mismatch > m_garfieldLutMaxTimeMismatch)
   {
     std::cout << PHWHERE << " the PHGarfield forward LUT was generated for the PHG4 drift velocity "
-              << m.nominal_phg4_drift_velocity_cm_per_ns << " cm/ns; this job uses " << drift_velocity
+              << meta.nominal_phg4_drift_velocity_cm_per_ns << " cm/ns; this job uses " << drift_velocity
               << " cm/ns (fractional mismatch " << velocity_mismatch << ", allowed " << m_garfieldLutMaxTimeMismatch
               << "). Aborting run." << std::endl;
     return Fun4AllReturnCodes::ABORTRUN;
   }
-  if (!std::isfinite(m.scale_zero_maximum_time_mismatch) || m.scale_zero_maximum_time_mismatch > m_garfieldLutMaxTimeMismatch)
+  if (!std::isfinite(meta.scale_zero_maximum_time_mismatch) || meta.scale_zero_maximum_time_mismatch > m_garfieldLutMaxTimeMismatch)
   {
     std::cout << PHWHERE << " the undistorted Garfield drift time of the LUT differs from the PHG4 nominal time by "
-              << m.scale_zero_maximum_time_mismatch << " (allowed " << m_garfieldLutMaxTimeMismatch
+              << meta.scale_zero_maximum_time_mismatch << " (allowed " << m_garfieldLutMaxTimeMismatch
               << "). Aborting run." << std::endl;
     return Fun4AllReturnCodes::ABORTRUN;
   }
@@ -1364,7 +1451,7 @@ int PHG4TpcElectronDrift::InitGarfieldLut(PHCompositeNode *topNode, const PHPara
 //_____________________________________________________________
 bool PHG4TpcElectronDrift::GarfieldLutFieldMatches(PHCompositeNode *topNode, const PHG4TpcGarfieldLut &lut, std::string &message)
 {
-  const auto &m = lut.metadata();
+  const auto &meta = lut.metadata();
   const auto *config = findNode::getClass<PHFieldConfig>(topNode, PHFieldUtility::GetDSTConfigNodeName());
   if (!config)
   {
@@ -1376,15 +1463,15 @@ bool PHG4TpcElectronDrift::GarfieldLutFieldMatches(PHCompositeNode *topNode, con
   if (type == PHFieldConfig::kFieldUniform)
   {
     const double bz = config->get_field_mag_z();
-    if (std::isfinite(bz) && bz == 0. && m.zero_magnetic_field)
+    if (std::isfinite(bz) && bz == 0. && meta.zero_magnetic_field)
     {
       return true;
     }
     message = std::format("Geant uses a uniform field Bz={} T, the LUT {}", bz,
-                          m.zero_magnetic_field ? std::string("B=0") : "the map " + m.magnetic_field_map);
+                          meta.zero_magnetic_field ? std::string("B=0") : "the map " + meta.magnetic_field_map);
     return false;
   }
-  if (m.zero_magnetic_field)
+  if (meta.zero_magnetic_field)
   {
     message = "the LUT was generated with B=0, Geant uses the map " + config->get_filename();
     return false;
@@ -1410,16 +1497,16 @@ bool PHG4TpcElectronDrift::GarfieldLutFieldMatches(PHCompositeNode *topNode, con
   const auto md5 = PHGarfieldForwardMap::PayloadMd5(path);
   std::ostringstream text;
   bool ok = true;
-  if (md5.empty() || m.magnetic_field_map_md5.empty() || md5 != m.magnetic_field_map_md5)
+  if (md5.empty() || meta.magnetic_field_map_md5.empty() || md5 != meta.magnetic_field_map_md5)
   {
     ok = false;
-    text << "Geant map " << path << " (MD5 '" << md5 << "') differs from the LUT map " << m.magnetic_field_map
-         << " (MD5 '" << m.magnetic_field_map_md5 << "')";
+    text << "Geant map " << path << " (MD5 '" << md5 << "') differs from the LUT map " << meta.magnetic_field_map
+         << " (MD5 '" << meta.magnetic_field_map_md5 << "')";
   }
   const double scale = config->get_magfield_rescale();
-  if (!std::isfinite(scale) || std::abs(scale - m.magnetic_field_scale) > 1.e-9 * std::max(1., std::abs(scale)))
+  if (!std::isfinite(scale) || std::abs(scale - meta.magnetic_field_scale) > 1.e-9 * std::max(1., std::abs(scale)))
   {
-    text << (ok ? "" : "; ") << "Geant field scale " << scale << ", LUT scale " << m.magnetic_field_scale;
+    text << (ok ? "" : "; ") << "Geant field scale " << scale << ", LUT scale " << meta.magnetic_field_scale;
     ok = false;
   }
   message = text.str();

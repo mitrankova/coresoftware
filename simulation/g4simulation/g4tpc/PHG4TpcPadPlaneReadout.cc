@@ -225,66 +225,24 @@ int PHG4TpcPadPlaneReadout::InitRun(PHCompositeNode *topNode)
 //_________________________________________________________
 double PHG4TpcPadPlaneReadout::getSingleEGEMAmplification()
 {
-  // Jin H.: For the GEM gain in sPHENIX TPC,
-  //         Bob pointed out the PHENIX HBD measured it as the Polya function with theta parameter = 0.8.
-  //         Just talked with Tom too, he suggest us to start the TPC modeling with simpler exponential function
-  //         with lambda parameter of 1/2000, (i.e. Polya function with theta parameter = 0, q_bar = 2000). Please note, this gain variation need to be sampled for each initial electron individually.
-  //         Summing over ~30 initial electrons, the distribution is pushed towards more Gauss like.
-  // Bob A.: I like Tom's suggestion to use the exponential distribution as a first approximation
-  //         for the single electron gain distribution -
-  //         and yes, the parameter you're looking for is of course the slope, which is the inverse gain.
-  double nelec = gsl_ran_exponential(RandomGenerator, averageGEMGain);
-  if (m_usePolya)
-  {
-    double y;
-    double xmax = 5000;
-    double ymax = 0.376;
-    while (true)
-    {
-      nelec = gsl_ran_flat(RandomGenerator, 0, xmax);
-      y = gsl_rng_uniform(RandomGenerator) * ymax;
-      if (y <= pow((1 + polyaTheta) * (nelec / averageGEMGain), polyaTheta) * exp(-(1 + polyaTheta) * (nelec / averageGEMGain)))
-      {
-        break;
-      }
-    }
-  }
-  // Put gain reading here
-
-  return nelec;
+  return getSingleEGEMAmplification(1.0);
 }
 
-//_________________________________________________________
 double PHG4TpcPadPlaneReadout::getSingleEGEMAmplification(double weight)
 {
-  // Jin H.: For the GEM gain in sPHENIX TPC,
-  //         Bob pointed out the PHENIX HBD measured it as the Polya function with theta parameter = 0.8.
-  //         Just talked with Tom too, he suggest us to start the TPC modeling with simpler exponential function
-  //         with lambda parameter of 1/2000, (i.e. Polya function with theta parameter = 0, q_bar = 2000). Please note, this gain variation need to be sampled for each initial electron individually.
-  //         Summing over ~30 initial electrons, the distribution is pushed towards more Gauss like.
-  // Bob A.: I like Tom's suggestion to use the exponential distribution as a first approximation
-  //         for the single electron gain distribution -
-  //         and yes, the parameter you're looking for is of course the slope, which is the inverse gain.
-  double q_bar = averageGEMGain * weight;
-  double nelec = gsl_ran_exponential(RandomGenerator, q_bar);
+  // Single-electron GEM gain with mean q_bar = gem_amplification * weight.
+  // Default: exponential (Tom, Bob A.). With use_polya the Polya distribution
+  //   P(q) ~ q^theta exp(-(1+theta) q / q_bar),
+  // measured with theta = 0.8 by the PHENIX HBD, sampled exactly as a Gamma
+  // distribution with shape 1+theta and scale q_bar/(1+theta): mean q_bar,
+  // relative variance 1/(1+theta), valid for any theta >= 0, no upper cut.
+  // theta = 0 is the exponential. Sampled for each electron individually.
+  const double q_bar = averageGEMGain * weight;
   if (m_usePolya)
   {
-    double y;
-    double xmax = 5000;
-    double ymax = 0.376;
-    while (true)
-    {
-      nelec = gsl_ran_flat(RandomGenerator, 0, xmax);
-      y = gsl_rng_uniform(RandomGenerator) * ymax;
-      if (y <= pow((1 + polyaTheta) * (nelec / q_bar), polyaTheta) * exp(-(1 + polyaTheta) * (nelec / q_bar)))
-      {
-        break;
-      }
-    }
+    return gsl_ran_gamma(RandomGenerator, 1.0 + polyaTheta, q_bar / (1.0 + polyaTheta));
   }
-  // Put gain reading here
-
-  return nelec;
+  return gsl_ran_exponential(RandomGenerator, q_bar);
 }
 
 //_________________________________________________________
@@ -949,8 +907,11 @@ void PHG4TpcPadPlaneReadout::SetDefaultParameters()
 
   set_default_double_param("neffelectrons_threshold", 1.0);
   set_default_double_param("gem_cloud_sigma", 0.04);     // cm = 400 microns
-  set_default_double_param("sampa_shaping_lead", 32.0);  // ns, for 80 ns SAMPA
-  set_default_double_param("sampa_shaping_tail", 48.0);  // ns, for 80 ns SAMPA
+  // obsolete (double-Gaussian shaping of the 80 ns SAMPA): kept so that old macros
+  // setting them still run, but not used; the time response uses sampa_peaking_time
+  set_default_double_param("sampa_shaping_lead", 32.0);
+  set_default_double_param("sampa_shaping_tail", 48.0);
+  set_default_double_param("sampa_peaking_time", 55.0);  // ns, SAMPA v5
 
   set_default_double_param("tpc_sector_phi_inner", 0.5024);  // 2 * M_PI / 12 );//sector size in phi for R1 sector
   set_default_double_param("tpc_sector_phi_mid", 0.5087);    // 2 * M_PI / 12 );//sector size in phi for R2 sector
@@ -967,6 +928,7 @@ void PHG4TpcPadPlaneReadout::SetDefaultParameters()
   */
   set_default_double_param("gem_amplification", 1400);
   set_default_double_param("polya_theta", 0.8);
+  set_default_int_param("use_polya", 0);  // 0: exponential single-electron gain (as before); 1: Polya with polya_theta
   return;
 }
 
@@ -985,12 +947,21 @@ void PHG4TpcPadPlaneReadout::UpdateInternalParameters()
         get_double_param("tpc_maxradius_outer")}};
 
   sigmaT = get_double_param("gem_cloud_sigma");
-  sigmaL = {{get_double_param("sampa_shaping_lead"),
-             get_double_param("sampa_shaping_tail")}};
-
+  // SAMPA response (t/Ts)^4 exp(-4 t/Ts), peaking at Ts
+  Ts = get_double_param("sampa_peaking_time");
 
   averageGEMGain = get_double_param("gem_amplification");
   polyaTheta = get_double_param("polya_theta");
+  m_usePolya = m_usePolya || (get_int_param("use_polya") != 0);
+  if (!(Ts > 0.) || !(averageGEMGain > 0.) || (m_usePolya && !(polyaTheta >= 0.)))
+  {
+    std::cout << PHWHERE << " invalid parameters: sampa_peaking_time " << Ts << " gem_amplification "
+              << averageGEMGain << " polya_theta " << polyaTheta << std::endl;
+    gSystem->Exit(1);
+  }
+  std::cout << "PHG4TpcPadPlaneReadout: GEM gain " << averageGEMGain << " per electron, "
+            << (m_usePolya ? "Polya theta " + std::to_string(polyaTheta) : std::string("exponential"))
+            << ", GEM cloud sigma " << sigmaT << " cm, SAMPA peaking time " << Ts << " ns" << std::endl;
 }
 
 void PHG4TpcPadPlaneReadout::makeChannelMask(hitMaskTpc &aMask, const std::string &dbName, const std::string &totalChannelsToMask)
