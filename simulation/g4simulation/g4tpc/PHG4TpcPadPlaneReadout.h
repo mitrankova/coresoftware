@@ -38,6 +38,26 @@ class PHG4TpcPadPlaneReadout : public PHG4TpcPadPlane
   void UseGain(const int flagToUseGain);
   void SetUseModuleGainWeights(const int flag) { m_use_module_gain_weights = flag; }
   void SetModuleGainWeightsFileName(const std::string &name) { m_tpc_module_gain_weights_file = name; }
+
+  // Per-(side, sector, layer) relative GEM gain taken from a data map, e.g. the
+  // dE/dx correction maps "Full_map_s0"/"Full_map_s1" (x = sector 0-11, y = layer index 0-47 = layer-7).
+  // map_is_correction = true: the map is a factor applied to data ADC, so gain ~ 1/value.
+  // normalization: 0 = mean weight 1 over the whole TPC (gem_amplification stays the average gain),
+  //                1 = mean weight 1 in each (side, region): only structure inside a region is taken.
+  // fix_region_edges: replace the first and last pad row of each region by the median of the
+  //                   inner rows of the same (side, sector, region); the edge rows of a data
+  //                   correction map mostly carry cluster truncation, which simulation already has.
+  void SetUseDataGainMap(const bool flag) { m_use_data_gain_map = flag; }
+  void SetDataGainMapFileName(const std::string &name) { m_data_gain_map_file = name; }
+  void SetDataGainMapHistPrefix(const std::string &prefix) { m_data_gain_map_hist_prefix = prefix; }
+  void SetDataGainMapIsCorrection(const bool flag) { m_data_gain_map_is_correction = flag; }
+  void SetDataGainMapNormalization(const int mode) { m_data_gain_map_normalization = mode; }
+  void SetDataGainMapFixRegionEdges(const bool flag) { m_data_gain_map_fix_region_edges = flag; }
+  void SetDataGainMapWeightRange(const double wmin, const double wmax)
+  {
+    m_data_gain_map_wmin = wmin;
+    m_data_gain_map_wmax = wmax;
+  }
   void ReadGain();
   void SetUsePolyaGEMGain(const int flagPolya) { m_usePolya = flagPolya; }
   void SetUseLangauGEMGain(const int flagLangau) { m_useLangau = flagLangau; }
@@ -77,6 +97,8 @@ class PHG4TpcPadPlaneReadout : public PHG4TpcPadPlane
 
   void makeChannelMask(hitMaskTpc& aMask, const std::string& dbName, const std::string& totalChannelsToMask);
 
+  int LoadDataGainMap();
+
   PHG4TpcGeomContainer *GeomContainer = nullptr;
   PHG4TpcGeom *LayerGeom = nullptr;
 
@@ -101,6 +123,19 @@ class PHG4TpcPadPlaneReadout : public PHG4TpcPadPlane
   // Weights are input from a file for all 72 TPC modules
   bool m_use_module_gain_weights {false};
   std::string m_tpc_module_gain_weights_file;
+
+  // data gain map, see SetUseDataGainMap
+  static constexpr int NTpcLayers {48};
+  static constexpr unsigned int FirstTpcLayer {7};
+  bool m_use_data_gain_map {false};
+  std::string m_data_gain_map_file;
+  std::string m_data_gain_map_hist_prefix {"Full_map_s"};
+  bool m_data_gain_map_is_correction {true};
+  int m_data_gain_map_normalization {0};
+  bool m_data_gain_map_fix_region_edges {true};
+  double m_data_gain_map_wmin {0.2};
+  double m_data_gain_map_wmax {5.0};
+  std::array<std::array<std::array<double, NTpcLayers>, 12>, 2> m_data_gain_weight {};
 
   // gaussian sampling
   static constexpr double _nsigmas {5};

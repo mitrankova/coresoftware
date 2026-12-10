@@ -37,11 +37,13 @@
 #include <gsl/gsl_randist.h>
 #include <gsl/gsl_rng.h>  // for gsl_rng_alloc
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>  // for getenv
 #include <format>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>      // for _Rb_tree_cons...
 #include <utility>  // for pair
 
@@ -145,6 +147,15 @@ int PHG4TpcPadPlaneReadout::InitRun(PHCompositeNode *topNode)
                     << " sector " << sector << " weight " << weight << std::endl;
         }
       }
+    }
+  }
+
+  if (m_use_data_gain_map)
+  {
+    const int ret = LoadDataGainMap();
+    if (ret != Fun4AllReturnCodes::EVENT_OK)
+    {
+      return ret;
     }
   }
 
@@ -536,8 +547,17 @@ void PHG4TpcPadPlaneReadout::MapToPadPlane(
       int tbin_num = adc_tbin[it];
       double adc_bin_share = adc_tbin_share[it];
 
+      // get the Tpc readout sector - there are 12 sectors with how many pads each?
+      unsigned int pads_per_sector = phibins / 12;
+      unsigned int sector = pad_num / pads_per_sector;
+
       // Divide electrons from avalanche between bins
       float neffelectrons = nelec * (pad_share) * (adc_bin_share);
+      if (m_use_data_gain_map && sector < 12 && layernum >= FirstTpcLayer && layernum < FirstTpcLayer + NTpcLayers)
+      {
+        // a multiplicative factor on the avalanche is exact for both the exponential and the Polya gain
+        neffelectrons *= m_data_gain_weight[side][sector][layernum - FirstTpcLayer];
+      }
       if (neffelectrons < neffelectrons_threshold)
       {
         continue;  // skip signals that will be below the noise suppression threshold
@@ -574,9 +594,7 @@ void PHG4TpcPadPlaneReadout::MapToPadPlane(
 
       // The side is an input parameter
 
-      // get the Tpc readout sector - there are 12 sectors with how many pads each?
-      unsigned int pads_per_sector = phibins / 12;
-      unsigned int sector = pad_num / pads_per_sector;
+      // sector computed above, same index as in the hitset key (TpcDefs::getSectorId)
       TrkrDefs::hitsetkey hitsetkey = TpcDefs::genHitSetKey(layernum, sector, side);
       // Use existing hitset or add new one if needed
       TrkrHitSetContainer::Iterator hitsetit = hitsetcontainer->findOrAddHitSet(hitsetkey);
@@ -866,6 +884,199 @@ void PHG4TpcPadPlaneReadout::populate_zigzag_phibins(const unsigned int side, co
   }
 
   return;
+}
+
+int PHG4TpcPadPlaneReadout::LoadDataGainMap()
+{
+  TFile *file = TFile::Open(m_data_gain_map_file.c_str(), "READ");
+  if (!file || file->IsZombie())
+  {
+    std::cout << PHWHERE << " data gain map enabled, but cannot open " << m_data_gain_map_file << ". Aborting." << std::endl;
+    delete file;
+    return Fun4AllReturnCodes::ABORTRUN;
+  }
+
+  // raw map values, NaN = missing
+  std::array<std::array<std::array<double, NTpcLayers>, NSectors>, NSides> value {};
+  for (int side = 0; side < NSides; ++side)
+  {
+    const std::string hname = m_data_gain_map_hist_prefix + std::to_string(side);
+    auto *h = dynamic_cast<TH2 *>(file->Get(hname.c_str()));
+    if (!h)
+    {
+      std::cout << PHWHERE << " histogram " << hname << " not found in " << m_data_gain_map_file << ". Aborting." << std::endl;
+      file->Close();
+      delete file;
+      return Fun4AllReturnCodes::ABORTRUN;
+    }
+    // y axis: layer index 0-47, or the absolute layer 7-54 if the axis goes beyond 48
+    const bool absolute_layer = h->GetYaxis()->GetXmax() > NTpcLayers + 0.5;
+    for (int sector = 0; sector < NSectors; ++sector)
+    {
+      for (int il = 0; il < NTpcLayers; ++il)
+      {
+        const double y = (absolute_layer ? il + FirstTpcLayer : il) + 0.5;
+        const double v = h->GetBinContent(h->GetXaxis()->FindBin(sector + 0.5), h->GetYaxis()->FindBin(y));
+        value[side][sector][il] = (std::isfinite(v) && v > 0) ? v : std::numeric_limits<double>::quiet_NaN();
+      }
+    }
+  }
+  file->Close();
+  delete file;
+
+  // pad-row index ranges of the three readout regions (16 rows each)
+  constexpr int rows_per_region = NTpcLayers / NRSectors;
+  auto median = [](std::vector<double> v)
+  {
+    if (v.empty())
+    {
+      return std::numeric_limits<double>::quiet_NaN();
+    }
+    std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+    return v[v.size() / 2];
+  };
+
+  // relative gain per cell, before normalization
+  int nmissing = 0;
+  int nedge = 0;
+  for (int side = 0; side < NSides; ++side)
+  {
+    for (int sector = 0; sector < NSectors; ++sector)
+    {
+      for (int region = 0; region < NRSectors; ++region)
+      {
+        const int first = region * rows_per_region;
+        const int last = first + rows_per_region - 1;
+        std::vector<double> inner;
+        for (int il = first + 1; il < last; ++il)
+        {
+          if (std::isfinite(value[side][sector][il]))
+          {
+            inner.push_back(value[side][sector][il]);
+          }
+        }
+        const double inner_median = median(inner);
+        for (int il = first; il <= last; ++il)
+        {
+          double v = value[side][sector][il];
+          if (m_data_gain_map_fix_region_edges && (il == first || il == last) && std::isfinite(inner_median))
+          {
+            v = inner_median;
+            ++nedge;
+          }
+          if (!std::isfinite(v))
+          {
+            v = inner_median;
+            ++nmissing;
+          }
+          double g = std::numeric_limits<double>::quiet_NaN();
+          if (std::isfinite(v) && v > 0)
+          {
+            g = m_data_gain_map_is_correction ? 1. / v : v;
+          }
+          m_data_gain_weight[side][sector][il] = g;
+        }
+      }
+    }
+  }
+
+  // normalization
+  auto normalize = [this](int side_min, int side_max, int row_min, int row_max)
+  {
+    double sum = 0;
+    int n = 0;
+    for (int side = side_min; side <= side_max; ++side)
+    {
+      for (int sector = 0; sector < NSectors; ++sector)
+      {
+        for (int il = row_min; il <= row_max; ++il)
+        {
+          if (std::isfinite(m_data_gain_weight[side][sector][il]))
+          {
+            sum += m_data_gain_weight[side][sector][il];
+            ++n;
+          }
+        }
+      }
+    }
+    const double mean = n > 0 ? sum / n : 1.;
+    for (int side = side_min; side <= side_max; ++side)
+    {
+      for (int sector = 0; sector < NSectors; ++sector)
+      {
+        for (int il = row_min; il <= row_max; ++il)
+        {
+          double &w = m_data_gain_weight[side][sector][il];
+          w = std::isfinite(w) ? w / mean : 1.;
+        }
+      }
+    }
+  };
+  if (m_data_gain_map_normalization == 1)
+  {
+    for (int side = 0; side < NSides; ++side)
+    {
+      for (int region = 0; region < NRSectors; ++region)
+      {
+        normalize(side, side, region * rows_per_region, (region + 1) * rows_per_region - 1);
+      }
+    }
+  }
+  else
+  {
+    normalize(0, NSides - 1, 0, NTpcLayers - 1);
+  }
+
+  // clamp and print a summary
+  int nclamped = 0;
+  std::array<std::array<double, NRSectors>, NSides> region_mean {};
+  double wmin = 1e9;
+  double wmax = 0;
+  for (int side = 0; side < NSides; ++side)
+  {
+    for (int sector = 0; sector < NSectors; ++sector)
+    {
+      for (int il = 0; il < NTpcLayers; ++il)
+      {
+        double &w = m_data_gain_weight[side][sector][il];
+        const double wc = std::clamp(w, m_data_gain_map_wmin, m_data_gain_map_wmax);
+        if (wc != w)
+        {
+          ++nclamped;
+          w = wc;
+        }
+        region_mean[side][il / rows_per_region] += w / (NSectors * rows_per_region);
+        wmin = std::min(wmin, w);
+        wmax = std::max(wmax, w);
+      }
+    }
+  }
+  std::cout << "PHG4TpcPadPlaneReadout: data gain map " << m_data_gain_map_file << " (" << m_data_gain_map_hist_prefix << "0/1)"
+            << ", gain " << (m_data_gain_map_is_correction ? "~ 1/value" : "~ value")
+            << ", normalization " << (m_data_gain_map_normalization == 1 ? "per side and region" : "whole TPC")
+            << ", edge rows replaced " << nedge << ", missing cells " << nmissing << ", clamped " << nclamped
+            << ", weight range " << wmin << " - " << wmax << std::endl;
+  for (int side = 0; side < NSides; ++side)
+  {
+    std::cout << "PHG4TpcPadPlaneReadout: data gain map side " << side << " mean weight R1/R2/R3 "
+              << region_mean[side][0] << " / " << region_mean[side][1] << " / " << region_mean[side][2] << std::endl;
+  }
+  if (Verbosity() > 0)
+  {
+    for (int side = 0; side < NSides; ++side)
+    {
+      for (int sector = 0; sector < NSectors; ++sector)
+      {
+        std::cout << " side " << side << " sector " << sector << " weights:";
+        for (int il = 0; il < NTpcLayers; ++il)
+        {
+          std::cout << " " << m_data_gain_weight[side][sector][il];
+        }
+        std::cout << std::endl;
+      }
+    }
+  }
+  return Fun4AllReturnCodes::EVENT_OK;
 }
 
 void PHG4TpcPadPlaneReadout::UseGain(const int flagToUseGain)
