@@ -159,6 +159,19 @@ int PHG4TpcPadPlaneReadout::InitRun(PHCompositeNode *topNode)
     }
   }
 
+  if (m_pad_response_mode == 1 || m_pad_response_mode == 2)
+  {
+    // PHG4TpcElectronDrift ignores the return code of this InitRun, so a failure stops the job here
+    if (LoadZigZagPads() != Fun4AllReturnCodes::EVENT_OK)
+    {
+      gSystem->Exit(1);
+    }
+    if (m_pad_response_mode == 1 && BuildPadResponseTables() != Fun4AllReturnCodes::EVENT_OK)
+    {
+      gSystem->Exit(1);
+    }
+  }
+
   if (m_useLangau)
   {
     int side;
@@ -349,12 +362,6 @@ void PHG4TpcPadPlaneReadout::MapToPadPlane(
     return;
   }
 
-  // store phi bins and tbins upfront to avoid repetitive checks on the phi methods
-  const auto phibins = LayerGeom->get_phibins();
-  /* pass_data.nphibins = phibins; */
-
-  const auto tbins = LayerGeom->get_zbins();
-
   sector_min_Phi = LayerGeom->get_sector_min_phi();
   sector_max_Phi = LayerGeom->get_sector_max_phi();
   phi_bin_width = LayerGeom->get_phistep();
@@ -467,69 +474,44 @@ void PHG4TpcPadPlaneReadout::MapToPadPlane(
               << std::endl;
   }
 
-  std::vector<int> pad_phibin;
-  std::vector<double> pad_phibin_share;
-
-  populate_zigzag_phibins(side, layernum, phi, sigmaT, pad_phibin, pad_phibin_share);
-  /* if (pad_phibin.size() == 0) { */
-  /* pass_data.neff_electrons = 0; */
-  /* } else { */
-  /* pass_data.fillPhiBins(pad_phibin); */
-  /* } */
-
-  // Normalize the shares so they add up to 1
-  double norm1 = 0.0;
-  for (unsigned int ipad = 0; ipad < pad_phibin.size(); ++ipad)
+  // Distribute the avalanche over the pads (and, optionally, neighbouring pad rows)
+  //====================================
+  std::vector<PadShare> pad_shares;
+  buildPadShares(side, layernum, phi, rad_gem, pad_shares);
+  if (pad_shares.empty())
   {
-    double pad_share = pad_phibin_share[ipad];
-    norm1 += pad_share;
-  }
-  for (unsigned int iphi = 0; iphi < pad_phibin.size(); ++iphi)
-  {
-    pad_phibin_share[iphi] /= norm1;
+    m_NHits++;
+    return;
   }
 
   // Distribute the charge between the pads in t
   //====================================
   if (Verbosity() > 100 && layernum == print_layer)
-    {
-      std::cout << "  populate t bins for layernum " << layernum
-		<< " with t_gem " << t_gem << " SAMPA peaking time  " << Ts << std::endl;
-    }
+  {
+    std::cout << "  populate t bins for layernum " << layernum
+              << " with t_gem " << t_gem << " SAMPA peaking time  " << Ts << std::endl;
+  }
 
   std::vector<int> adc_tbin;
   std::vector<double> adc_tbin_share;
   sampaTimeDistribution(t_gem, adc_tbin, adc_tbin_share);
 
-  /* if (adc_tbin.size() == 0)  { */
-  /* pass_data.neff_electrons = 0; */
-  /* } else { */
-  /* pass_data.fillTimeBins(adc_tbin); */
-  /* } */
-
   // Normalize the shares so that they add up to 1
   double tnorm = 0.0;
-  for (unsigned int it = 0; it < adc_tbin.size(); ++it)
+  for (double bin_share : adc_tbin_share)
   {
-    double bin_share = adc_tbin_share[it];
     tnorm += bin_share;
   }
-  for (unsigned int it = 0; it < adc_tbin.size(); ++it)
+  if (!(tnorm > 0))
   {
-    adc_tbin_share[it] /= tnorm;
+    m_NHits++;
+    return;
+  }
+  for (double &bin_share : adc_tbin_share)
+  {
+    bin_share /= tnorm;
   }
 
-  /*
-  if(layernum == print_layer)
-    {
-      std::cout << "t_gem " << t_gem << std::endl;
-      for (unsigned int it = 0; it < adc_tbin.size(); ++it)
-	{
-	  std::cout << " tbin " << adc_tbin[it] << " share " << adc_tbin_share[it] << std::endl;
-	}
-    }
-  */
-  
   // Fill HitSetContainer
   //===============
   // These are used to do a quick clustering for checking
@@ -537,68 +519,60 @@ void PHG4TpcPadPlaneReadout::MapToPadPlane(
   double t_integral = 0.0;
   double weight = 0.0;
 
-  for (unsigned int ipad = 0; ipad < pad_phibin.size(); ++ipad)
+  for (const auto &ps : pad_shares)
   {
-    int pad_num = pad_phibin[ipad];
-    double pad_share = pad_phibin_share[ipad];
+    PHG4TpcGeom *geom = ps.geom;
+    const unsigned int padlayer = ps.layer;
+    const int pad_num = ps.pad;
+    const double pad_share = ps.share;
+    const int phibins = geom->get_phibins();
+    const int tbins = geom->get_zbins();
+    if (pad_num < 0 || pad_num >= phibins)
+    {
+      std::cout << " Error making key: pad_phibin " << pad_num << " nphibins " << phibins << std::endl;
+      continue;
+    }
+    // get the Tpc readout sector - there are 12 sectors with how many pads each?
+    const unsigned int pads_per_sector = phibins / 12;
+    const unsigned int sector = pad_num / pads_per_sector;
 
     for (unsigned int it = 0; it < adc_tbin.size(); ++it)
     {
       int tbin_num = adc_tbin[it];
       double adc_bin_share = adc_tbin_share[it];
 
-      // get the Tpc readout sector - there are 12 sectors with how many pads each?
-      unsigned int pads_per_sector = phibins / 12;
-      unsigned int sector = pad_num / pads_per_sector;
-
       // Divide electrons from avalanche between bins
       float neffelectrons = nelec * (pad_share) * (adc_bin_share);
-      if (m_use_data_gain_map && sector < 12 && layernum >= FirstTpcLayer && layernum < FirstTpcLayer + NTpcLayers)
+      if (m_use_data_gain_map && sector < 12 && padlayer >= FirstTpcLayer && padlayer < FirstTpcLayer + NTpcLayers)
       {
         // a multiplicative factor on the avalanche is exact for both the exponential and the Polya gain
-        neffelectrons *= m_data_gain_weight[side][sector][layernum - FirstTpcLayer];
+        neffelectrons *= m_data_gain_weight[side][sector][padlayer - FirstTpcLayer];
       }
       if (neffelectrons < neffelectrons_threshold)
       {
         continue;  // skip signals that will be below the noise suppression threshold
       }
 
-      if (tbin_num >= tbins)
+      if (tbin_num < 0 || tbin_num >= tbins)
       {
         std::cout << " Error making key: adc_tbin " << tbin_num << " ntbins " << tbins << std::endl;
-      }
-      if (pad_num >= phibins)
-      {
-        std::cout << " Error making key: pad_phibin " << pad_num << " nphibins " << phibins << std::endl;
+        continue;
       }
 
-      // collect information to do simple clustering. Checks operation of PHG4CylinderCellTpcReco, and
-      // is also useful for comparison with PHG4TpcClusterizer result when running single track events.
-      // The only information written to the cell other than neffelectrons is tbin and pad number, so get those from geometry
-      double tcenter = LayerGeom->get_zcenter(tbin_num);
-      double phicenter = LayerGeom->get_phicenter(pad_num, side);
+      // collect information to do simple clustering
+      double tcenter = geom->get_zcenter(tbin_num);
+      double phicenter = geom->get_phicenter(pad_num, side);
       phi_integral += phicenter * neffelectrons;
       t_integral += tcenter * neffelectrons;
       weight += neffelectrons;
-      if (Verbosity() > 1 && layernum == print_layer)
+      if (Verbosity() > 1 && padlayer == print_layer)
       {
-        std::cout << "   tbin_num " << tbin_num << " tcenter " << tcenter << " pad_num " << pad_num << " phicenter " << phicenter
+        std::cout << "   layer " << padlayer << " tbin_num " << tbin_num << " tcenter " << tcenter << " pad_num " << pad_num << " phicenter " << phicenter
                   << " neffelectrons " << neffelectrons << " neffelectrons_threshold " << neffelectrons_threshold << std::endl;
       }
 
-      // new containers
-      //============
-      // We add the Tpc TrkrHitsets directly to the node using hitsetcontainer
-      // We need to create the TrkrHitSet if not already made - each TrkrHitSet should correspond to a Tpc readout module
       // The hitset key includes the layer, sector, side
-
-      // The side is an input parameter
-
-      // sector computed above, same index as in the hitset key (TpcDefs::getSectorId)
-      TrkrDefs::hitsetkey hitsetkey = TpcDefs::genHitSetKey(layernum, sector, side);
-      // Use existing hitset or add new one if needed
-      TrkrHitSetContainer::Iterator hitsetit = hitsetcontainer->findOrAddHitSet(hitsetkey);
-      TrkrHitSetContainer::Iterator single_hitsetit = single_hitsetcontainer->findOrAddHitSet(hitsetkey);
+      TrkrDefs::hitsetkey hitsetkey = TpcDefs::genHitSetKey(padlayer, sector, side);
       TrkrDefs::hitkey hitkey;
 
       if (m_maskDeadChannels)
@@ -619,12 +593,15 @@ void PHG4TpcPadPlaneReadout::MapToPadPlane(
           continue;
         }
       }
+      // Use existing hitset or add new one if needed
+      TrkrHitSetContainer::Iterator hitsetit = hitsetcontainer->findOrAddHitSet(hitsetkey);
+      TrkrHitSetContainer::Iterator single_hitsetit = single_hitsetcontainer->findOrAddHitSet(hitsetkey);
+
       // generate the key for this hit, requires tbin and phibin
       hitkey = TpcDefs::genHitKey((unsigned int) pad_num, (unsigned int) tbin_num);
 
       // See if this hit already exists
-      TrkrHit *hit = nullptr;
-      hit = hitsetit->second->getHit(hitkey);
+      TrkrHit *hit = hitsetit->second->getHit(hitkey);
       if (!hit)
       {
         // create a new one
@@ -637,28 +614,15 @@ void PHG4TpcPadPlaneReadout::MapToPadPlane(
       tpc_truth_clusterer.addhitset(hitsetkey, hitkey, neffelectrons);
 
       // repeat for the single_hitsetcontainer
-      // See if this hit already exists
-      TrkrHit *single_hit = nullptr;
-      single_hit = single_hitsetit->second->getHit(hitkey);
+      TrkrHit *single_hit = single_hitsetit->second->getHit(hitkey);
       if (!single_hit)
       {
-        // create a new one
         single_hit = new TrkrHitv2();
         single_hitsetit->second->addHitSpecificKey(hitkey, single_hit);
       }
-      // Either way, add the energy to it  -- adc values will be added at digitization
       single_hit->addEnergy(neffelectrons);
-
-      /*
-      if (Verbosity() > 0)
-      {
-        assert(nthit);
-        nthit->Fill(layernum, pad_num, tbin_num, neffelectrons);
-      }
-      */
-
     }  // end of loop over adc T bins
-  }  // end of loop over zigzag pads
+  }  // end of loop over pads
   /* pass_data.phi_integral = phi_integral; */
   /* pass_data.time_integral = t_integral; */
 
@@ -888,11 +852,22 @@ void PHG4TpcPadPlaneReadout::populate_zigzag_phibins(const unsigned int side, co
 
 int PHG4TpcPadPlaneReadout::LoadDataGainMap()
 {
+  // never leave the weights at 0: that would remove all TPC charge
+  for (auto &side_weights : m_data_gain_weight)
+  {
+    for (auto &sector_weights : side_weights)
+    {
+      sector_weights.fill(1.);
+    }
+  }
+
   TFile *file = TFile::Open(m_data_gain_map_file.c_str(), "READ");
   if (!file || file->IsZombie())
   {
-    std::cout << PHWHERE << " data gain map enabled, but cannot open " << m_data_gain_map_file << ". Aborting." << std::endl;
+    std::cout << PHWHERE << " data gain map enabled, but cannot open " << m_data_gain_map_file << ". Exiting." << std::endl;
     delete file;
+    // PHG4TpcElectronDrift ignores the return code of the pad plane InitRun, so stop here
+    gSystem->Exit(1);
     return Fun4AllReturnCodes::ABORTRUN;
   }
 
@@ -904,9 +879,10 @@ int PHG4TpcPadPlaneReadout::LoadDataGainMap()
     auto *h = dynamic_cast<TH2 *>(file->Get(hname.c_str()));
     if (!h)
     {
-      std::cout << PHWHERE << " histogram " << hname << " not found in " << m_data_gain_map_file << ". Aborting." << std::endl;
+      std::cout << PHWHERE << " histogram " << hname << " not found in " << m_data_gain_map_file << ". Exiting." << std::endl;
       file->Close();
       delete file;
+      gSystem->Exit(1);
       return Fun4AllReturnCodes::ABORTRUN;
     }
     // y axis: layer index 0-47, or the absolute layer 7-54 if the axis goes beyond 48
@@ -1079,6 +1055,741 @@ int PHG4TpcPadPlaneReadout::LoadDataGainMap()
   return Fun4AllReturnCodes::EVENT_OK;
 }
 
+//_________________________________________________________
+void PHG4TpcPadPlaneReadout::selectLayerGeom(PHG4TpcGeom *geom)
+{
+  LayerGeom = geom;
+  sector_min_Phi = geom->get_sector_min_phi();
+  sector_max_Phi = geom->get_sector_max_phi();
+  phi_bin_width = geom->get_phistep();
+}
+
+//_________________________________________________________
+std::vector<unsigned int> PHG4TpcPadPlaneReadout::rowsInRadialWindow(const double rad, const double reach)
+{
+  std::vector<unsigned int> rows;
+  const auto range = GeomContainer->get_begin_end();
+  for (auto it = range.first; it != range.second; ++it)
+  {
+    const double r = it->second->get_radius();
+    const double half = 0.5 * it->second->get_thickness();
+    if (r + half > rad - reach && r - half < rad + reach)
+    {
+      rows.push_back(it->second->get_layer());
+    }
+  }
+  return rows;
+}
+
+//_________________________________________________________
+void PHG4TpcPadPlaneReadout::buildPadShares(const unsigned int side, const unsigned int layernum, const double phi, const double rad_gem, std::vector<PadShare> &shares)
+{
+  shares.clear();
+  PHG4TpcGeom *primary = LayerGeom;
+  if (m_pad_response_mode == 1)
+  {
+    addTablePadShares(side, layernum, phi, rad_gem, shares);
+  }
+  else if (m_pad_response_mode == 2)
+  {
+    addDirectPadShares(side, layernum, phi, rad_gem, shares);
+  }
+  if (shares.empty())
+  {
+    // mode 0, or no pad polygons for this row
+    addAnalyticPadShares(side, layernum, phi, rad_gem, shares);
+  }
+  selectLayerGeom(primary);
+
+  double total = 0;
+  for (const auto &s : shares)
+  {
+    total += s.share;
+  }
+  if (!(total > 0))
+  {
+    shares.clear();
+    return;
+  }
+  if (m_pad_response_renormalize)
+  {
+    for (auto &s : shares)
+    {
+      s.share /= total;
+    }
+  }
+}
+
+//_________________________________________________________
+void PHG4TpcPadPlaneReadout::addAnalyticPadShares(const unsigned int side, const unsigned int layernum, const double phi, const double rad_gem, std::vector<PadShare> &shares)
+{
+  std::vector<unsigned int> rows;
+  if (m_pad_response_cross_rows)
+  {
+    rows = rowsInRadialWindow(rad_gem, _nsigmas * sigmaT);
+  }
+  if (rows.empty())
+  {
+    rows.push_back(layernum);
+  }
+  const double inv_sqrt2_sigma = 1.0 / (M_SQRT2 * sigmaT);
+  for (const unsigned int row : rows)
+  {
+    PHG4TpcGeom *geom = GeomContainer->GetLayerCellGeom(row);
+    if (!geom)
+    {
+      continue;
+    }
+    double radw = 1.0;
+    if (m_pad_response_cross_rows)
+    {
+      // fraction of the cloud radially inside this row
+      const double r = geom->get_radius();
+      const double half = 0.5 * geom->get_thickness();
+      radw = 0.5 * (std::erf((r + half - rad_gem) * inv_sqrt2_sigma) - std::erf((r - half - rad_gem) * inv_sqrt2_sigma));
+      if (!(radw > 0))
+      {
+        continue;
+      }
+    }
+    selectLayerGeom(geom);
+    const double phi_row = (row == layernum) ? phi : check_phi(side, phi, rad_gem);
+    std::vector<int> bins;
+    std::vector<double> share;
+    populate_zigzag_phibins(side, row, phi_row, sigmaT, bins, share);
+    double norm = 0;
+    for (const double s : share)
+    {
+      norm += s;
+    }
+    if (!(norm > 0))
+    {
+      continue;
+    }
+    for (size_t i = 0; i < bins.size(); ++i)
+    {
+      shares.push_back({geom, row, bins[i], radw * share[i] / norm});
+    }
+  }
+}
+
+//_________________________________________________________
+void PHG4TpcPadPlaneReadout::rotatePointToReferenceSector(PHG4TpcGeom *geom, const double x, const double y, const unsigned int side, double &xNew, double &yNew)
+{
+  // Board-file pads are drawn in the frame of sector 2 (as in the ZigZagSimulation branch):
+  // rotate by the difference of the sector boundaries, and mirror x for the south side.
+  const auto wrap = [](double a)
+  { return std::remainder(a, 2. * M_PI); };
+  const auto &smin = geom->get_sector_min_phi();
+  const auto &smax = geom->get_sector_max_phi();
+  const double R = std::hypot(x, y);
+  const double phi = wrap(std::atan2(y, x));
+
+  int sector = -1;
+  for (int s = 0; s < NSectors; ++s)
+  {
+    const double lo = wrap(smin[side][s]);
+    const double hi = wrap(smax[side][s]);
+    const bool inside = (lo <= hi) ? (phi >= lo && phi < hi) : (phi >= lo || phi < hi);
+    if (inside)
+    {
+      sector = s;
+      break;
+    }
+  }
+  if (sector < 0)
+  {
+    // in a gap: nearest sector centre
+    double best = 1e9;
+    for (int s = 0; s < NSectors; ++s)
+    {
+      const double lo = smin[side][s];
+      const double centre = wrap(lo + 0.5 * wrap(smax[side][s] - lo));
+      const double d = std::fabs(wrap(phi - centre));
+      if (d < best)
+      {
+        best = d;
+        sector = s;
+      }
+    }
+  }
+  constexpr int refSector = 2;
+  const double dphi = (side == 0) ? wrap(smin[side][sector] - smin[side][refSector])
+                                  : wrap(smax[side][sector] - smax[side][refSector]);
+  const double phiRot = wrap(phi - dphi);
+  xNew = R * std::cos(phiRot);
+  yNew = R * std::sin(phiRot);
+  if (side == 0)
+  {
+    xNew = -xNew;
+  }
+}
+
+//_________________________________________________________
+bool PHG4TpcPadPlaneReadout::pointInPolygon(const double x, const double y, const std::vector<std::array<double, 2>> &poly)
+{
+  const size_t n = poly.size();
+  if (n < 3)
+  {
+    return false;
+  }
+  bool inside = false;
+  for (size_t i = 0, j = n - 1; i < n; j = i++)
+  {
+    const double xi = poly[i][0];
+    const double yi = poly[i][1];
+    const double xj = poly[j][0];
+    const double yj = poly[j][1];
+    if ((yi > y) != (yj > y) && x < xj + (xi - xj) * (y - yj) / (yi - yj))
+    {
+      inside = !inside;
+    }
+  }
+  return inside;
+}
+
+//_________________________________________________________
+double PHG4TpcPadPlaneReadout::gaussianOverPolygon(const double xc, const double yc, const double sigma, const double reach, const double step, const std::vector<std::array<double, 2>> &poly) const
+{
+  double xmin = poly[0][0];
+  double xmax = xmin;
+  double ymin = poly[0][1];
+  double ymax = ymin;
+  for (const auto &p : poly)
+  {
+    xmin = std::min(xmin, p[0]);
+    xmax = std::max(xmax, p[0]);
+    ymin = std::min(ymin, p[1]);
+    ymax = std::max(ymax, p[1]);
+  }
+  const double x0 = std::max(xmin, xc - reach);
+  const double x1 = std::min(xmax, xc + reach);
+  const double y0 = std::max(ymin, yc - reach);
+  const double y1 = std::min(ymax, yc + reach);
+  if (x1 <= x0 || y1 <= y0)
+  {
+    return 0;
+  }
+  const int nx = static_cast<int>(std::ceil((x1 - x0) / step));
+  const int ny = static_cast<int>(std::ceil((y1 - y0) / step));
+  const double inv2s2 = 1. / (2. * sigma * sigma);
+  double total = 0;
+  for (int ix = 0; ix < nx; ++ix)
+  {
+    const double x = x0 + (ix + 0.5) * step;
+    for (int iy = 0; iy < ny; ++iy)
+    {
+      const double y = y0 + (iy + 0.5) * step;
+      const double d2 = (x - xc) * (x - xc) + (y - yc) * (y - yc);
+      if (d2 > reach * reach || !pointInPolygon(x, y, poly))
+      {
+        continue;
+      }
+      total += std::exp(-d2 * inv2s2);
+    }
+  }
+  return total * step * step / (2. * M_PI * sigma * sigma);
+}
+
+//_________________________________________________________
+void PHG4TpcPadPlaneReadout::addDirectPadShares(const unsigned int side, const unsigned int layernum, const double phi, const double rad_gem, std::vector<PadShare> &shares)
+{
+  const double reach = m_pad_response_nsigma * sigmaT;
+  const double step = m_pad_response_step_sigma * sigmaT;
+  std::vector<unsigned int> rows;
+  if (m_pad_response_cross_rows)
+  {
+    rows = rowsInRadialWindow(rad_gem, reach);
+  }
+  if (rows.empty())
+  {
+    rows.push_back(layernum);
+  }
+  const double x = rad_gem * std::cos(phi);
+  const double y = rad_gem * std::sin(phi);
+  for (const unsigned int row : rows)
+  {
+    if (row >= m_zz_pads.size())
+    {
+      continue;
+    }
+    const auto &pads = m_zz_pads[row];
+    PHG4TpcGeom *geom = GeomContainer->GetLayerCellGeom(row);
+    if (!geom || pads.size() < 2 || static_cast<int>(pads.size()) != geom->get_phibins() / NSectors)
+    {
+      continue;
+    }
+    const int n = static_cast<int>(pads.size());
+    selectLayerGeom(geom);
+    double xn = 0;
+    double yn = 0;
+    rotatePointToReferenceSector(geom, x, y, side, xn, yn);
+    const double dphi = std::remainder(pads[n - 1].phi - pads[0].phi, 2. * M_PI) / (n - 1);
+    const int j0 = static_cast<int>(std::lround(std::remainder(std::atan2(yn, xn) - pads[0].phi, 2. * M_PI) / dphi));
+    const int sector = geom->get_phibin(phi, side) / n;
+    for (int j = std::max(0, j0 - PadResponseK); j <= std::min(n - 1, j0 + PadResponseK); ++j)
+    {
+      const double f = gaussianOverPolygon(xn, yn, sigmaT, reach, step, pads[j].vertices);
+      if (f > 0)
+      {
+        shares.push_back({geom, row, sector * n + (n - 1 - j), f});
+      }
+    }
+  }
+}
+
+//_________________________________________________________
+void PHG4TpcPadPlaneReadout::addTablePadShares(const unsigned int side, const unsigned int layernum, const double phi, const double rad_gem, std::vector<PadShare> &shares)
+{
+  if (layernum >= m_pr_table.size() || !m_pr_table[layernum].valid)
+  {
+    return;
+  }
+  const auto &tab = m_pr_table[layernum];
+  PHG4TpcGeom *geom = GeomContainer->GetLayerCellGeom(layernum);
+  selectLayerGeom(geom);
+  const int n = tab.npads;
+
+  double xn = 0;
+  double yn = 0;
+  rotatePointToReferenceSector(geom, rad_gem * std::cos(phi), rad_gem * std::sin(phi), side, xn, yn);
+  const double s = std::remainder(std::atan2(yn, xn) - tab.phi0, 2. * M_PI) / tab.dphi;
+  int j0 = static_cast<int>(std::lround(s));
+  double u = s - j0;
+  if (j0 < 0)
+  {
+    j0 = 0;
+    u = -0.5;
+  }
+  else if (j0 >= n)
+  {
+    j0 = n - 1;
+    u = 0.5;
+  }
+  const double v = std::clamp(std::hypot(xn, yn) - tab.radius, -tab.half, tab.half);
+  const int sector = geom->get_phibin(phi, side) / n;
+
+  // bilinear interpolation between table nodes
+  const double fu = (u + 0.5) * (tab.nu - 1);
+  const int iu = std::clamp(static_cast<int>(std::floor(fu)), 0, tab.nu - 2);
+  const double au = std::clamp(fu - iu, 0., 1.);
+  const double fv = (v + tab.half) / (2. * tab.half) * (tab.nv - 1);
+  const int iv = std::clamp(static_cast<int>(std::floor(fv)), 0, tab.nv - 2);
+  const double av = std::clamp(fv - iv, 0., 1.);
+  constexpr int nk = 2 * PadResponseK + 1;
+  const auto node = [&](int a, int b)
+  { return static_cast<size_t>((a * tab.nv + b) * 3 * nk); };
+  const size_t n00 = node(iu, iv);
+  const size_t n10 = node(iu + 1, iv);
+  const size_t n01 = node(iu, iv + 1);
+  const size_t n11 = node(iu + 1, iv + 1);
+
+  for (int dr = -1; dr <= 1; ++dr)
+  {
+    if (dr != 0 && !m_pad_response_cross_rows)
+    {
+      continue;
+    }
+    const int row = static_cast<int>(layernum) + dr;
+    if (row < static_cast<int>(FirstTpcLayer) || row >= static_cast<int>(FirstTpcLayer + NTpcLayers))
+    {
+      continue;
+    }
+    PHG4TpcGeom *rowgeom = (dr == 0) ? geom : GeomContainer->GetLayerCellGeom(row);
+    if (!rowgeom)
+    {
+      continue;
+    }
+    for (int dj = -PadResponseK; dj <= PadResponseK; ++dj)
+    {
+      const size_t k = static_cast<size_t>((dr + 1) * nk + dj + PadResponseK);
+      const double f = (1 - au) * (1 - av) * tab.frac[n00 + k] + au * (1 - av) * tab.frac[n10 + k] +
+                       (1 - au) * av * tab.frac[n01 + k] + au * av * tab.frac[n11 + k];
+      if (f <= 1e-7)
+      {
+        continue;
+      }
+      const int j = j0 + dj;
+      if (j < 0 || j >= n)
+      {
+        continue;  // beyond the module edge
+      }
+      shares.push_back({rowgeom, static_cast<unsigned int>(row), sector * n + (n - 1 - j), f});
+    }
+  }
+}
+
+//_________________________________________________________
+int PHG4TpcPadPlaneReadout::LoadZigZagPads()
+{
+  for (auto &v : m_zz_pads)
+  {
+    v.clear();
+  }
+  for (int region = 0; region < NRSectors; ++region)
+  {
+    std::ifstream in(m_zz_brd_files[region]);
+    if (!in)
+    {
+      std::cout << PHWHERE << " cannot open pad-plane board file " << m_zz_brd_files[region] << std::endl;
+      return Fun4AllReturnCodes::ABORTRUN;
+    }
+    struct Entry
+    {
+      int row;
+      int pad;
+      ZigZagPad poly;
+    };
+    std::vector<Entry> entries;
+    std::string line;
+    bool inSignal = false;
+    bool keep = false;
+    bool inPolygon = false;
+    std::string name;
+    ZigZagPad current;
+    ZigZagPad last;
+    bool have_last = false;
+    const auto attribute = [](const std::string &text, const std::string &key, std::string &value)
+    {
+      const size_t a = text.find(key + "=\"");
+      if (a == std::string::npos)
+      {
+        return false;
+      }
+      const size_t b = text.find('"', a + key.size() + 2);
+      value = text.substr(a + key.size() + 2, b - a - key.size() - 2);
+      return true;
+    };
+    while (std::getline(in, line))
+    {
+      const size_t first = line.find_first_not_of(" \t");
+      if (first == std::string::npos)
+      {
+        continue;
+      }
+      line = line.substr(first);
+      if (!inSignal && line.starts_with("<signal "))
+      {
+        inSignal = true;
+        have_last = false;
+        attribute(line, "name", name);
+        keep = name.starts_with("ZZ");
+        continue;
+      }
+      if (inSignal && keep && !inPolygon && line.starts_with("<polygon"))
+      {
+        inPolygon = true;
+        current = ZigZagPad();
+        continue;
+      }
+      if (inPolygon && line.starts_with("<vertex"))
+      {
+        std::string xs;
+        std::string ys;
+        if (attribute(line, "x", xs) && attribute(line, "y", ys))
+        {
+          current.vertices.push_back({std::stod(xs) / 10., std::stod(ys) / 10.});  // mm -> cm
+        }
+        continue;
+      }
+      if (inPolygon && line.starts_with("</polygon>"))
+      {
+        inPolygon = false;
+        last = current;  // as in the ZigZagSimulation branch: the last polygon of a signal is the pad
+        have_last = current.vertices.size() >= 3;
+        continue;
+      }
+      if (inSignal && line.starts_with("</signal>"))
+      {
+        inSignal = false;
+        int row = -1;
+        int pad = -1;
+        if (keep && have_last && std::sscanf(name.c_str(), "ZZ.%d.%d", &row, &pad) == 2)
+        {
+          entries.push_back({row, pad, last});
+        }
+        keep = false;
+      }
+    }
+    if (entries.empty())
+    {
+      std::cout << PHWHERE << " no ZZ pads found in " << m_zz_brd_files[region] << std::endl;
+      return Fun4AllReturnCodes::ABORTRUN;
+    }
+    int rowmin = 1000;
+    int padmin = 100000;
+    for (const auto &e : entries)
+    {
+      rowmin = std::min(rowmin, e.row);
+      padmin = std::min(padmin, e.pad);
+    }
+    // per row: order by pad number of the name; report if the file order differs
+    std::map<int, std::vector<const Entry *>> byrow;
+    for (const auto &e : entries)
+    {
+      byrow[e.row - rowmin].push_back(&e);
+    }
+    bool file_order_matches = true;
+    for (auto &[row, list] : byrow)
+    {
+      for (size_t i = 0; i < list.size(); ++i)
+      {
+        if (list[i]->pad - padmin != static_cast<int>(i))
+        {
+          file_order_matches = false;
+        }
+      }
+      std::sort(list.begin(), list.end(), [](const Entry *a, const Entry *b)
+                { return a->pad < b->pad; });
+      const unsigned int layer = FirstTpcLayer + region * 16 + row;
+      if (row < 0 || row >= 16 || layer >= m_zz_pads.size())
+      {
+        continue;
+      }
+      auto &pads = m_zz_pads[layer];
+      for (const auto *e : list)
+      {
+        ZigZagPad p = e->poly;
+        double cx = 0;
+        double cy = 0;
+        p.xmin = p.xmax = p.vertices[0][0];
+        p.ymin = p.ymax = p.vertices[0][1];
+        for (const auto &vtx : p.vertices)
+        {
+          cx += vtx[0];
+          cy += vtx[1];
+          p.xmin = std::min(p.xmin, vtx[0]);
+          p.xmax = std::max(p.xmax, vtx[0]);
+          p.ymin = std::min(p.ymin, vtx[1]);
+          p.ymax = std::max(p.ymax, vtx[1]);
+        }
+        p.phi = std::atan2(cy, cx);
+        pads.push_back(p);
+      }
+    }
+    std::cout << "PHG4TpcPadPlaneReadout: zig-zag pads from " << m_zz_brd_files[region] << ": " << entries.size()
+              << " pads in " << byrow.size() << " rows (row numbers from " << rowmin << ", pad numbers from " << padmin
+              << "), file order " << (file_order_matches ? "matches" : "DIFFERS FROM") << " pad-number order" << std::endl;
+  }
+  // completeness per row
+  int incomplete = 0;
+  for (unsigned int layer = FirstTpcLayer; layer < FirstTpcLayer + NTpcLayers; ++layer)
+  {
+    PHG4TpcGeom *geom = GeomContainer->GetLayerCellGeom(layer);
+    if (!geom || static_cast<int>(m_zz_pads[layer].size()) != geom->get_phibins() / NSectors)
+    {
+      ++incomplete;
+      std::cout << "PHG4TpcPadPlaneReadout: layer " << layer << " has " << m_zz_pads[layer].size() << " zig-zag pads, geometry "
+                << (geom ? geom->get_phibins() / NSectors : -1) << " per sector: analytic response used there" << std::endl;
+    }
+  }
+  if (incomplete == static_cast<int>(NTpcLayers))
+  {
+    std::cout << PHWHERE << " no layer has a complete set of zig-zag pads" << std::endl;
+    return Fun4AllReturnCodes::ABORTRUN;
+  }
+  return Fun4AllReturnCodes::EVENT_OK;
+}
+
+//_________________________________________________________
+int PHG4TpcPadPlaneReadout::BuildPadResponseTables()
+{
+  const double sigma = sigmaT;
+  const double reach = m_pad_response_nsigma * sigma;
+  const double step = m_pad_response_step_sigma * sigma;
+  constexpr int nk = 2 * PadResponseK + 1;
+  int nbuilt = 0;
+  double worst_periodicity = 0;
+  double worst_uncovered = 0;
+  int max_nodes = 0;
+  for (unsigned int layer = FirstTpcLayer; layer < FirstTpcLayer + NTpcLayers; ++layer)
+  {
+    auto &tab = m_pr_table[layer];
+    tab = PadResponseTable();
+    const auto &pads = m_zz_pads[layer];
+    PHG4TpcGeom *geom = GeomContainer->GetLayerCellGeom(layer);
+    const int n = static_cast<int>(pads.size());
+    if (!geom || n < nk + 2 || n != geom->get_phibins() / NSectors)
+    {
+      continue;
+    }
+    tab.npads = n;
+    tab.phi0 = pads[0].phi;
+    tab.dphi = std::remainder(pads[n - 1].phi - pads[0].phi, 2. * M_PI) / (n - 1);
+    tab.radius = geom->get_radius();
+    tab.half = 0.5 * geom->get_thickness();
+    // node spacing sigma/4 unless set: the interpolation error is then below ~1% of the cloud per pad
+    tab.nu = m_pad_response_nu > 0 ? m_pad_response_nu : std::max(9, static_cast<int>(std::ceil(std::fabs(tab.dphi) * tab.radius / (0.25 * sigma))) + 1);
+    tab.nv = m_pad_response_nv > 0 ? m_pad_response_nv : std::max(9, static_cast<int>(std::ceil(2 * tab.half / (0.25 * sigma))) + 1);
+    max_nodes = std::max(max_nodes, tab.nu * tab.nv);
+    for (int j = 0; j < n; ++j)
+    {
+      const double dev = std::fabs(std::remainder(pads[j].phi - (tab.phi0 + j * tab.dphi), 2. * M_PI) / tab.dphi);
+      worst_periodicity = std::max(worst_periodicity, dev);
+    }
+
+    // candidate polygons around the reference pad, in this row and (optionally) the neighbouring rows of the same module
+    const int jref = n / 2;
+    struct Candidate
+    {
+      int code;
+      const ZigZagPad *pad;
+    };
+    std::vector<Candidate> cands;
+    const int region = (layer - FirstTpcLayer) / 16;
+    for (int dr = -1; dr <= 1; ++dr)
+    {
+      if (dr != 0 && !m_pad_response_cross_rows)
+      {
+        continue;
+      }
+      const int row = static_cast<int>(layer) + dr;
+      if (row < static_cast<int>(FirstTpcLayer) || row >= static_cast<int>(FirstTpcLayer + NTpcLayers) ||
+          (row - static_cast<int>(FirstTpcLayer)) / 16 != region || static_cast<int>(m_zz_pads[row].size()) != n)
+      {
+        continue;
+      }
+      for (int dj = -PadResponseK; dj <= PadResponseK; ++dj)
+      {
+        cands.push_back({(dr + 1) * nk + dj + PadResponseK, &m_zz_pads[row][jref + dj]});
+      }
+    }
+
+    // ownership raster in a local frame (t along the row, rho radial) at the reference pad
+    const double aref = tab.phi0 + jref * tab.dphi;
+    const double er[2] = {std::cos(aref), std::sin(aref)};
+    const double et[2] = {-std::sin(aref), std::cos(aref)};
+    const double cx = tab.radius * er[0];
+    const double cy = tab.radius * er[1];
+    const double tmax = 0.5 * std::fabs(tab.dphi) * (tab.radius + tab.half) + reach + 2 * step;
+    const double rmax = tab.half + reach + 2 * step;
+    const int nt = static_cast<int>(std::ceil(2 * tmax / step));
+    const int nr = static_cast<int>(std::ceil(2 * rmax / step));
+    std::vector<int> owner(static_cast<size_t>(nt) * nr, -1);
+    int inrow = 0;
+    int inrow_uncovered = 0;
+    for (int it = 0; it < nt; ++it)
+    {
+      const double t = -tmax + (it + 0.5) * step;
+      for (int ir = 0; ir < nr; ++ir)
+      {
+        const double rho = -rmax + (ir + 0.5) * step;
+        const double x = cx + rho * er[0] + t * et[0];
+        const double y = cy + rho * er[1] + t * et[1];
+        int code = -1;
+        for (const auto &cand : cands)
+        {
+          const auto &p = *cand.pad;
+          if (x < p.xmin || x > p.xmax || y < p.ymin || y > p.ymax)
+          {
+            continue;
+          }
+          if (pointInPolygon(x, y, p.vertices))
+          {
+            code = cand.code;
+            break;
+          }
+        }
+        owner[static_cast<size_t>(it) * nr + ir] = code;
+        if (std::fabs(rho) < tab.half - 2 * step && std::fabs(t) < 0.5 * std::fabs(tab.dphi) * tab.radius)
+        {
+          ++inrow;
+          if (code < 0)
+          {
+            ++inrow_uncovered;
+          }
+        }
+      }
+    }
+    if (inrow > 0)
+    {
+      worst_uncovered = std::max(worst_uncovered, static_cast<double>(inrow_uncovered) / inrow);
+    }
+
+    // response at the table nodes: cloud centred at (u pitches, v cm) from the centre of the nearest pad
+    tab.frac.assign(static_cast<size_t>(tab.nu) * tab.nv * 3 * nk, 0.f);
+    const double inv2s2 = 1. / (2 * sigma * sigma);
+    const int w = static_cast<int>(std::ceil(reach / step)) + 1;
+    std::array<double, 3 * nk> acc {};
+    for (int iu = 0; iu < tab.nu; ++iu)
+    {
+      const double u = -0.5 + static_cast<double>(iu) / (tab.nu - 1);
+      for (int iv = 0; iv < tab.nv; ++iv)
+      {
+        const double v = -tab.half + 2. * tab.half * iv / (tab.nv - 1);
+        const double a = aref + u * tab.dphi;
+        const double qx = (tab.radius + v) * std::cos(a) - cx;
+        const double qy = (tab.radius + v) * std::sin(a) - cy;
+        const double tq = qx * et[0] + qy * et[1];
+        const double rq = qx * er[0] + qy * er[1];
+        const int it0 = static_cast<int>(std::floor((tq + tmax) / step));
+        const int ir0 = static_cast<int>(std::floor((rq + rmax) / step));
+        acc.fill(0);
+        double wsum = 0;
+        for (int it = std::max(0, it0 - w); it <= std::min(nt - 1, it0 + w); ++it)
+        {
+          const double dt = -tmax + (it + 0.5) * step - tq;
+          for (int ir = std::max(0, ir0 - w); ir <= std::min(nr - 1, ir0 + w); ++ir)
+          {
+            const double drho = -rmax + (ir + 0.5) * step - rq;
+            const double d2 = dt * dt + drho * drho;
+            if (d2 > reach * reach)
+            {
+              continue;
+            }
+            const double g = std::exp(-d2 * inv2s2);
+            wsum += g;
+            const int code = owner[static_cast<size_t>(it) * nr + ir];
+            if (code >= 0)
+            {
+              acc[code] += g;
+            }
+          }
+        }
+        if (wsum > 0)
+        {
+          const size_t base = (static_cast<size_t>(iu) * tab.nv + iv) * 3 * nk;
+          for (int k = 0; k < 3 * nk; ++k)
+          {
+            tab.frac[base + k] = static_cast<float>(acc[k] / wsum);
+          }
+        }
+      }
+    }
+    tab.valid = true;
+    ++nbuilt;
+    if (Verbosity() > 0)
+    {
+      const size_t centre = (static_cast<size_t>(tab.nu / 2) * tab.nv + tab.nv / 2) * 3 * nk;
+      std::cout << "PHG4TpcPadPlaneReadout: pad response table layer " << layer << ": " << n << " pads, pitch "
+                << std::fabs(tab.dphi) * tab.radius << " cm, cloud at pad centre ->";
+      for (int k = 0; k < 3 * nk; ++k)
+      {
+        if (tab.frac[centre + k] > 1e-3)
+        {
+          std::cout << " (row " << k / nk - 1 << ", pad " << k % nk - PadResponseK << ") " << tab.frac[centre + k];
+        }
+      }
+      std::cout << std::endl;
+    }
+  }
+  std::cout << "PHG4TpcPadPlaneReadout: zig-zag pad response tables for " << nbuilt << " of " << NTpcLayers << " layers ("
+            << "up to " << max_nodes << " nodes per pad, cloud sigma " << sigma << " cm, "
+            << m_pad_response_nsigma << " sigma, step " << step * 1e4 << " um)"
+            << ", largest deviation from a uniform pad pitch " << worst_periodicity << " pitch"
+            << ", largest uncovered fraction inside a pad row " << worst_uncovered << std::endl;
+  if (worst_periodicity > 0.1)
+  {
+    std::cout << "PHG4TpcPadPlaneReadout: WARNING the pad centroids are not evenly spaced; the table assumes a periodic pad row" << std::endl;
+  }
+  if (nbuilt == 0)
+  {
+    std::cout << PHWHERE << " no pad response table could be built" << std::endl;
+    return Fun4AllReturnCodes::ABORTRUN;
+  }
+  return Fun4AllReturnCodes::EVENT_OK;
+}
+
 void PHG4TpcPadPlaneReadout::UseGain(const int flagToUseGain)
 {
   m_flagToUseGain = flagToUseGain;
@@ -1140,6 +1851,15 @@ void PHG4TpcPadPlaneReadout::SetDefaultParameters()
   set_default_double_param("gem_amplification", 1400);
   set_default_double_param("polya_theta", 0.8);
   set_default_int_param("use_polya", 0);  // 0: exponential single-electron gain (as before); 1: Polya with polya_theta
+
+  // pad response: 0 analytic (master), 1 zig-zag polygons tabulated, 2 zig-zag polygons direct
+  set_default_int_param("pad_response_mode", 0);
+  set_default_int_param("pad_response_cross_rows", 0);   // 1: share the cloud with neighbouring pad rows
+  set_default_int_param("pad_response_renormalize", 1);  // 1: shares add up to 1 (charge between pads is not lost)
+  set_default_double_param("pad_response_nsigma", 3.0);  // cloud extent used by modes 1 and 2
+  set_default_double_param("pad_response_step_sigma", 0.1);  // integration step / cloud sigma, modes 1 and 2
+  set_default_int_param("pad_response_table_nu", 0);   // table nodes across one pad pitch (0: node spacing sigma/4)
+  set_default_int_param("pad_response_table_nv", 0);   // table nodes across one pad row (0: node spacing sigma/4)
   return;
 }
 
@@ -1164,6 +1884,20 @@ void PHG4TpcPadPlaneReadout::UpdateInternalParameters()
   averageGEMGain = get_double_param("gem_amplification");
   polyaTheta = get_double_param("polya_theta");
   m_usePolya = m_usePolya || (get_int_param("use_polya") != 0);
+  m_pad_response_mode = get_int_param("pad_response_mode");
+  m_pad_response_cross_rows = get_int_param("pad_response_cross_rows") != 0;
+  m_pad_response_renormalize = get_int_param("pad_response_renormalize") != 0;
+  m_pad_response_nsigma = get_double_param("pad_response_nsigma");
+  m_pad_response_step_sigma = get_double_param("pad_response_step_sigma");
+  m_pad_response_nu = get_int_param("pad_response_table_nu");
+  m_pad_response_nv = get_int_param("pad_response_table_nv");
+  if (m_pad_response_mode < 0 || m_pad_response_mode > 2 || !(m_pad_response_nsigma > 0) || !(m_pad_response_step_sigma > 0) ||
+      (m_pad_response_nu != 0 && m_pad_response_nu < 3) || (m_pad_response_nv != 0 && m_pad_response_nv < 3))
+  {
+    std::cout << PHWHERE << " invalid pad response parameters: mode " << m_pad_response_mode << " nsigma " << m_pad_response_nsigma
+              << " step " << m_pad_response_step_sigma << " table " << m_pad_response_nu << " x " << m_pad_response_nv << std::endl;
+    gSystem->Exit(1);
+  }
   if (!(Ts > 0.) || !(averageGEMGain > 0.) || (m_usePolya && !(polyaTheta >= 0.)))
   {
     std::cout << PHWHERE << " invalid parameters: sampa_peaking_time " << Ts << " gem_amplification "
@@ -1172,7 +1906,9 @@ void PHG4TpcPadPlaneReadout::UpdateInternalParameters()
   }
   std::cout << "PHG4TpcPadPlaneReadout: GEM gain " << averageGEMGain << " per electron, "
             << (m_usePolya ? "Polya theta " + std::to_string(polyaTheta) : std::string("exponential"))
-            << ", GEM cloud sigma " << sigmaT << " cm, SAMPA peaking time " << Ts << " ns" << std::endl;
+            << ", GEM cloud sigma " << sigmaT << " cm, SAMPA peaking time " << Ts << " ns"
+            << ", pad response " << (m_pad_response_mode == 0 ? "analytic" : (m_pad_response_mode == 1 ? "zig-zag polygons (table)" : "zig-zag polygons (direct)"))
+            << (m_pad_response_cross_rows ? ", shared with neighbouring rows" : "") << std::endl;
 }
 
 void PHG4TpcPadPlaneReadout::makeChannelMask(hitMaskTpc &aMask, const std::string &dbName, const std::string &totalChannelsToMask)

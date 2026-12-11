@@ -58,6 +58,17 @@ class PHG4TpcPadPlaneReadout : public PHG4TpcPadPlane
     m_data_gain_map_wmin = wmin;
     m_data_gain_map_wmax = wmax;
   }
+
+  // Pad response (how the avalanche cloud is shared between pads), parameter pad_response_mode:
+  //   0: analytic zig-zag response of master (triangle-like, 1D in r-phi)          [default]
+  //   1: real zig-zag pad polygons from the board files, tabulated at InitRun      (fast)
+  //   2: real zig-zag pad polygons, direct 2D integration for every electron     (slow, validation)
+  // pad_response_cross_rows = 1 shares the cloud with the neighbouring pad rows (all modes).
+  // Board files (EAGLE .brd, pads named ZZ.<row>.<pad>), one per readout region R1/R2/R3:
+  void SetZigZagPadPlaneFiles(const std::string &r1, const std::string &r2, const std::string &r3)
+  {
+    m_zz_brd_files = {r1, r2, r3};
+  }
   void ReadGain();
   void SetUsePolyaGEMGain(const int flagPolya) { m_usePolya = flagPolya; }
   void SetUseLangauGEMGain(const int flagLangau) { m_useLangau = flagLangau; }
@@ -99,6 +110,26 @@ class PHG4TpcPadPlaneReadout : public PHG4TpcPadPlane
 
   int LoadDataGainMap();
 
+  // pad response helpers
+  struct PadShare
+  {
+    PHG4TpcGeom *geom {nullptr};
+    unsigned int layer {0};
+    int pad {-1};
+    double share {0};
+  };
+  void buildPadShares(const unsigned int side, const unsigned int layernum, const double phi, const double rad_gem, std::vector<PadShare> &shares);
+  void addAnalyticPadShares(const unsigned int side, const unsigned int layernum, const double phi, const double rad_gem, std::vector<PadShare> &shares);
+  void addTablePadShares(const unsigned int side, const unsigned int layernum, const double phi, const double rad_gem, std::vector<PadShare> &shares);
+  void addDirectPadShares(const unsigned int side, const unsigned int layernum, const double phi, const double rad_gem, std::vector<PadShare> &shares);
+  std::vector<unsigned int> rowsInRadialWindow(const double rad, const double reach);
+  void selectLayerGeom(PHG4TpcGeom *geom);
+  int LoadZigZagPads();
+  int BuildPadResponseTables();
+  void rotatePointToReferenceSector(PHG4TpcGeom *geom, const double x, const double y, const unsigned int side, double &xNew, double &yNew);
+  static bool pointInPolygon(const double x, const double y, const std::vector<std::array<double, 2>> &poly);
+  double gaussianOverPolygon(const double xc, const double yc, const double sigma, const double reach, const double step, const std::vector<std::array<double, 2>> &poly) const;
+
   PHG4TpcGeomContainer *GeomContainer = nullptr;
   PHG4TpcGeom *LayerGeom = nullptr;
 
@@ -136,6 +167,39 @@ class PHG4TpcPadPlaneReadout : public PHG4TpcPadPlane
   double m_data_gain_map_wmin {0.2};
   double m_data_gain_map_wmax {5.0};
   std::array<std::array<std::array<double, NTpcLayers>, 12>, 2> m_data_gain_weight {};
+
+  // pad response, see SetZigZagPadPlaneFiles
+  int m_pad_response_mode {0};
+  bool m_pad_response_cross_rows {false};
+  bool m_pad_response_renormalize {true};
+  double m_pad_response_nsigma {3.0};
+  double m_pad_response_step_sigma {0.1};  // integration step in units of the cloud sigma
+  int m_pad_response_nu {0};               // table nodes across one pad pitch (0: automatic)
+  int m_pad_response_nv {0};               // table nodes across one pad row (0: automatic)
+  static constexpr int PadResponseK {3};   // pads on each side of the nearest pad kept in the table
+  std::array<std::string, 3> m_zz_brd_files {{"/sphenix/user/mitrankova/Simulation/PadPlane/AutoPad-R1-RevA.brd",
+                                               "/sphenix/user/mitrankova/Simulation/PadPlane/AutoPad-R2-RevA-Pads.brd",
+                                               "/sphenix/user/mitrankova/Simulation/PadPlane/AutoPad-R3-RevA.brd"}};
+  struct ZigZagPad
+  {
+    std::vector<std::array<double, 2>> vertices;  // cm, frame of the reference sector of the board file
+    double xmin {0}, xmax {0}, ymin {0}, ymax {0};
+    double phi {0};
+  };
+  // index: layer; vector index: polygon index j, pad number in the sector = npads - 1 - j
+  std::array<std::vector<ZigZagPad>, FirstTpcLayer + NTpcLayers> m_zz_pads;
+  struct PadResponseTable
+  {
+    bool valid {false};
+    int npads {0};
+    double phi0 {0};     // angle of polygon 0 in the board frame
+    double dphi {0};     // signed angular pitch between polygon j and j+1
+    double radius {0};   // row centre
+    double half {0};     // half row thickness
+    int nu {0}, nv {0};
+    std::vector<float> frac;  // [iu][iv][dr+1][dj+K], fraction of the cloud on pad (row+dr, j0+dj)
+  };
+  std::array<PadResponseTable, FirstTpcLayer + NTpcLayers> m_pr_table;
 
   // gaussian sampling
   static constexpr double _nsigmas {5};
