@@ -14,6 +14,10 @@ pkginclude_HEADERS = \
   Tpc_ModuleTrackDisplay.h \
   Tpc_AssembledTrackDisplay.h \
   Tpc_PolyClusterDisplay.h \
+  Tpc_SimTruthDisplayTools.h \
+  Tpc_AssembledTrackDisplay_Sim.h \
+  Tpc_ModuleTrackDisplay_Sim.h \
+  Tpc_PolyClusterDisplay_Sim.h \
   Tpc_PolyClusterResiduals.h \
   TpcV0CandidateTree.h \
   BeamCrossingAnalysis.h \
@@ -31,6 +35,10 @@ libTrackingDiagnostics_la_SOURCES = \
   Tpc_ModuleTrackDisplay.cc \
   Tpc_AssembledTrackDisplay.cc \
   Tpc_PolyClusterDisplay.cc \
+  Tpc_SimTruthDisplayTools.cc \
+  Tpc_AssembledTrackDisplay_Sim.cc \
+  Tpc_ModuleTrackDisplay_Sim.cc \
+  Tpc_PolyClusterDisplay_Sim.cc \
   Tpc_PolyClusterResiduals.cc \
   TpcV0CandidateTree.cc \
   BeamCrossingAnalysis.cc \
