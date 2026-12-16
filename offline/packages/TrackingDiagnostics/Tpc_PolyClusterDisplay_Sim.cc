@@ -32,6 +32,11 @@
 
 namespace
 {
+  // largest step between consecutive G4 points of one truth line: TPC G4 hits are about one
+  // layer apart; between the vertex, MVTX, INTT and TPC the radial gaps are up to about 20 cm
+  constexpr double kTruthTpcGap = 5.0;   // cm
+  constexpr double kTruthAnyGap = 30.0;  // cm
+
   int cluster_color(const unsigned int icluster)
   {
     static const int colors[] = {
@@ -379,6 +384,7 @@ Tpc_PolyClusterDisplay_Sim::Tpc_PolyClusterDisplay_Sim(const std::string& name,
   , m_magneticFieldTesla(1.4)
   , m_useStraightLineTracks(false)
   , m_drawClusters(true)
+  , m_drawUnselectedClusters(true)
   , m_drawReco(true)
   , m_drawTruth(true)
   , m_drawTruthVertices(true)
@@ -493,6 +499,7 @@ int Tpc_PolyClusterDisplay_Sim::process_event(PHCompositeNode* topNode)
   std::vector<TPolyLine3D*> truth_lines;
   std::map<unsigned int, const Tpc_PolyTrackVertex*> poly_track_vertices_by_assembled_track_id;
   std::map<unsigned int, std::vector<const Tpc_PolyCluster*>> clusters_by_assembled_track_id;
+  std::vector<const Tpc_PolyCluster*> unselected_clusters;  // no final vertex in the z window
   const unsigned int nvertices = m_finalTrackVertices ? m_finalTrackVertices->size() : 0;
   for (unsigned int ivtx = 0; ivtx < nvertices; ++ivtx)
   {
@@ -520,6 +527,7 @@ int Tpc_PolyClusterDisplay_Sim::process_event(PHCompositeNode* topNode)
         (vertex_iter == poly_track_vertices_by_assembled_track_id.end() ||
          !track_vertex_z_selected(vertex_iter->second, m_trackVertexZMin, m_trackVertexZMax)))
     {
+      unselected_clusters.push_back(cluster);
       continue;
     }
     clusters_by_assembled_track_id[source_id].push_back(cluster);
@@ -528,6 +536,7 @@ int Tpc_PolyClusterDisplay_Sim::process_event(PHCompositeNode* topNode)
 
   // ---- color of every assembled track: species of its dominant truth particle, or the palette
   std::map<unsigned int, int> track_colors;
+  std::set<int> reco_species;  // species of the matched particles, for the legend
   for (const auto& kv : clusters_by_assembled_track_id)
   {
     int color = cluster_color(kv.first);
@@ -542,8 +551,16 @@ int Tpc_PolyClusterDisplay_Sim::process_event(PHCompositeNode* topNode)
         }
       }
       const int truth_id = m_truth.dominant_particle(hits);
-      color = truth_id != 0 ? Tpc_SimTruthDisplayTools::species_color(m_truth.species_of_track(truth_id))
-                            : m_style.unmatchedRecoColor;
+      if (truth_id != 0)
+      {
+        const int species = m_truth.species_of_track(truth_id);
+        reco_species.insert(species);
+        color = Tpc_SimTruthDisplayTools::species_color(species);
+      }
+      else
+      {
+        color = m_style.unmatchedRecoColor;
+      }
     }
     track_colors[kv.first] = color;
   }
@@ -569,6 +586,23 @@ int Tpc_PolyClusterDisplay_Sim::process_event(PHCompositeNode* topNode)
         }
         markers.push_back(make_cluster_marker(z, x, y, color_of(kv.first, kv.first)));
         ++nclustersPlotted;
+      }
+    }
+    if (m_drawUnselectedClusters)
+    {
+      for (const Tpc_PolyCluster* cluster : unselected_clusters)
+      {
+        const double x = cluster->get_centroid_x();
+        const double y = cluster->get_centroid_y();
+        const double z = cluster->get_centroid_z();
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z) || z < m_zmin || z > m_zmax)
+        {
+          continue;
+        }
+        TPolyMarker3D* marker = make_cluster_marker(z, x, y, kGray + 1);
+        marker->SetMarkerStyle(24);
+        marker->SetMarkerSize(0.8);
+        markers.push_back(marker);
       }
     }
   }
@@ -639,6 +673,10 @@ int Tpc_PolyClusterDisplay_Sim::process_event(PHCompositeNode* topNode)
 
   // ---- truth trajectories and production vertices
   std::set<int> species_present;
+  if (m_drawReco || m_drawClusters)
+  {
+    species_present = reco_species;
+  }
   std::set<std::array<long, 3>> truth_vertices_drawn;
   for (const auto& kv : m_truth.particles())
   {
@@ -652,6 +690,7 @@ int Tpc_PolyClusterDisplay_Sim::process_event(PHCompositeNode* topNode)
       std::vector<std::array<double, 3>> points;
       std::vector<bool> breaks;
       bool outside = false;
+      const Tpc_SimTruthDisplayTools::G4Point* prev = nullptr;
       for (const auto& g : p.g4)
       {
         if (!m_truthFromVertex && g.source != Tpc_SimTruthDisplayTools::kTpc)
@@ -663,8 +702,19 @@ int Tpc_PolyClusterDisplay_Sim::process_event(PHCompositeNode* topNode)
           outside = true;  // the next point inside starts a new segment
           continue;
         }
-        breaks.push_back(outside);
+        // a jump between consecutive points means the particle left the detector (e.g. a looper
+        // going out of the TPC and coming back): start a new segment instead of a straight bridge
+        bool gap = false;
+        if (prev)
+        {
+          const double d = std::sqrt((g.x - prev->x) * (g.x - prev->x) + (g.y - prev->y) * (g.y - prev->y) +
+                                     (g.z - prev->z) * (g.z - prev->z));
+          const bool bothTpc = g.source == Tpc_SimTruthDisplayTools::kTpc && prev->source == Tpc_SimTruthDisplayTools::kTpc;
+          gap = d > (bothTpc ? kTruthTpcGap : kTruthAnyGap);
+        }
+        breaks.push_back(outside || gap);
         outside = false;
+        prev = &g;
         points.push_back({g.z, g.x, g.y});
       }
       const size_t before = truth_lines.size();
@@ -724,7 +774,16 @@ int Tpc_PolyClusterDisplay_Sim::process_event(PHCompositeNode* topNode)
   c3->Modified();
   c3->Update();
   c3->Write();
-  delete c3;
+  {
+    std::vector<TObject*> drawn = {h3, legend};
+    drawn.insert(drawn.end(), truth_lines.begin(), truth_lines.end());
+    drawn.insert(drawn.end(), lines.begin(), lines.end());
+    for (auto* group : {&markers, &pca_markers, &collision_vertex_markers, &truth_vertex_markers})
+    {
+      drawn.insert(drawn.end(), group->begin(), group->end());
+    }
+    Tpc_SimTruthDisplayTools::close_canvas(c3, drawn);
+  }
 
   Tpc_SimTruthDisplayTools::delete_legend(legend);
   for (auto* group : {&markers, &pca_markers, &collision_vertex_markers, &truth_vertex_markers})

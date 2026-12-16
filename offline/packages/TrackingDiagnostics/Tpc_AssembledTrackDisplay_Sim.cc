@@ -440,6 +440,7 @@ namespace
     unsigned int side = 0;
     bool single_module = false;
     int color = kBlack;
+    int species = -1;  // species of the matched particle, -1 if none
     std::vector<Tpc_AssembledTrackDisplay_Sim::HitPoint> pts;
     FitResult fit;
   };
@@ -656,8 +657,15 @@ int Tpc_AssembledTrackDisplay_Sim::process_event(PHCompositeNode* topNode)
     if (m_recoColorByTruth)
     {
       const int tid = m_truth.dominant_particle(hit_indices);
-      d.color = tid != 0 ? Tpc_SimTruthDisplayTools::species_color(m_truth.species_of_track(tid))
-                         : m_style.unmatchedRecoColor;
+      if (tid != 0)
+      {
+        d.species = m_truth.species_of_track(tid);
+        d.color = Tpc_SimTruthDisplayTools::species_color(d.species);
+      }
+      else
+      {
+        d.color = m_style.unmatchedRecoColor;
+      }
     }
     else
     {
@@ -687,6 +695,16 @@ int Tpc_AssembledTrackDisplay_Sim::process_event(PHCompositeNode* topNode)
         }
       }
       ntruth_lines += truth_tpr.size();
+    }
+    if (m_drawReco)
+    {
+      for (const auto& d : drawn)
+      {
+        if (d.side == side && d.species >= 0)
+        {
+          species_present.insert(d.species);
+        }
+      }
     }
 
     // frames: full binning with hits, one bin per axis without (no memory, same axes)
@@ -780,17 +798,22 @@ int Tpc_AssembledTrackDisplay_Sim::process_event(PHCompositeNode* topNode)
       frame->Draw(hist_option);
       draw_lines(truth);  // truth below, reco on top
       draw_lines(reco);
+      TLegend* leg = nullptr;
       if (m_drawLegend && (m_drawTruth || m_recoColorByTruth))
       {
-        TLegend* leg = Tpc_SimTruthDisplayTools::make_legend(0.01, 0.70, 0.24, 0.99, m_style,
-                                                            m_drawReco && m_recoColorByTruth, species_present);
+        leg = Tpc_SimTruthDisplayTools::make_legend(0.01, 0.70, 0.24, 0.99, m_style,
+                                                   m_drawReco && m_recoColorByTruth, species_present);
         leg->Draw();
         legends.push_back(leg);
       }
       c->Modified();
       c->Update();
       c->Write();
-      delete c;
+      // the truth lines are shared with the single-module canvas: the canvas must not delete them
+      std::vector<TObject*> canvas_objects = {frame, leg};
+      canvas_objects.insert(canvas_objects.end(), truth.begin(), truth.end());
+      canvas_objects.insert(canvas_objects.end(), reco.begin(), reco.end());
+      Tpc_SimTruthDisplayTools::close_canvas(c, canvas_objects);
     };
 
     write_canvas(std::format("c3_evt{:06}_timebin_phi_radius_fits_side{}", m_evt, side),

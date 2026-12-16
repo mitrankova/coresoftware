@@ -16,7 +16,9 @@
 #include <trackbase/TrkrHitSetContainer.h>
 #include <trackbase/TrkrHitTruthAssoc.h>
 
+#include <TCanvas.h>
 #include <TLegend.h>
+#include <TList.h>
 #include <TLine.h>
 #include <TMath.h>
 #include <TPolyLine3D.h>
@@ -247,13 +249,10 @@ namespace Tpc_SimTruthDisplayTools
             }
             TrkrHitTruthAssoc::MMap g4map;
             assoc->getG4Hits(hsk, hk, g4map);
-            if (g4map.empty())
-            {
-              continue;
-            }
-            ++nmatched;
-            const double w = adc / static_cast<double>(g4map.size());
-            auto& truthOfHit = m_hitTruth[hit_uid(hsk, hk)];
+            // the G4 hits of this TPC hit; the hit's ADC is shared among them by deposited energy
+            // (equal shares if no energy is stored)
+            std::vector<std::pair<PHG4Hit*, PHG4HitDefs::keytype>> g4hits;
+            double esum = 0;
             for (const auto& entry : g4map)
             {
               const PHG4HitDefs::keytype g4key = entry.second.second;
@@ -262,8 +261,25 @@ namespace Tpc_SimTruthDisplayTools
               {
                 continue;
               }
+              g4hits.emplace_back(g4hit, g4key);
+              esum += std::max(0.0, static_cast<double>(g4hit->get_edep()));
+            }
+            if (g4hits.empty())
+            {
+              continue;
+            }
+            ++nmatched;
+            std::map<int, double> share;  // track id -> ADC share of this hit
+            for (const auto& [g4hit, g4key] : g4hits)
+            {
+              const double w = esum > 0 ? adc * std::max(0.0, static_cast<double>(g4hit->get_edep())) / esum
+                                        : adc / static_cast<double>(g4hits.size());
               const int trackid = g4hit->get_trkid();
-              truthOfHit.emplace_back(trackid, w);
+              share[trackid] += w;
+              if (w <= 0)
+              {
+                continue;
+              }
               Particle* p = candidate(trackid);
               if (!p)
               {
@@ -286,6 +302,11 @@ namespace Tpc_SimTruthDisplayTools
               a.tbin += w * TpcDefs::getTBin(hk);
               a.phi += w * unwrap_near(phi, a.phiRef);
               a.radius += w * radius;
+            }
+            auto& truthOfHit = m_hitTruth[hit_uid(hsk, hk)];
+            for (const auto& kv : share)
+            {
+              truthOfHit.emplace_back(kv.first, kv.second);
             }
           }
         }
@@ -397,24 +418,42 @@ namespace Tpc_SimTruthDisplayTools
 
   int Collector::dominant_particle(const std::vector<HitIndex>& hits, double* fraction) const
   {
-    std::map<int, double> sum;
+    // Each hit votes, with its ADC, for the particle that gave most of its charge. Summing the
+    // shares instead lets a delta electron, which puts all its energy into a few hits of its
+    // parent's track, outweigh the parent on short tracks.
+    std::map<int, double> votes;
     double total = 0;
+    std::set<unsigned long long> seen;
     for (const auto& h : hits)
     {
-      auto it = m_hitTruth.find(hit_uid(h.first, h.second));
-      if (it == m_hitTruth.end())
+      const unsigned long long uid = hit_uid(h.first, h.second);
+      if (!seen.insert(uid).second)
       {
         continue;
       }
+      auto it = m_hitTruth.find(uid);
+      if (it == m_hitTruth.end() || it->second.empty())
+      {
+        continue;
+      }
+      int top = 0;
+      double topw = -1;
+      double adc = 0;
       for (const auto& tw : it->second)
       {
-        sum[tw.first] += tw.second;
-        total += tw.second;
+        adc += tw.second;
+        if (tw.second > topw)
+        {
+          topw = tw.second;
+          top = tw.first;
+        }
       }
+      votes[top] += adc;
+      total += adc;
     }
     int best = 0;
     double bestw = 0;
-    for (const auto& kv : sum)
+    for (const auto& kv : votes)
     {
       if (kv.second > bestw)
       {
@@ -490,35 +529,73 @@ namespace Tpc_SimTruthDisplayTools
   TLegend* make_legend(const double x1, const double y1, const double x2, const double y2, const LineStyle& style,
                        const bool withReco, const std::set<int>& speciesPresent)
   {
-    auto* legend = new TLegend(x1, y1, x2, y2);
+    // one colored box per species (truth or reco lines of that color), then the two line styles
+    std::vector<int> species;
+    for (int s = 0; s < kNSpecies; ++s)
+    {
+      if (speciesPresent.empty() || speciesPresent.contains(s))
+      {
+        species.push_back(s);
+      }
+    }
+    const int rows = static_cast<int>(species.size()) + 1 + (withReco ? 1 : 0);
+    constexpr double kRowHeight = 0.045;
+    const double ylow = std::max(y1, y2 - rows * kRowHeight);
+
+    auto* legend = new TLegend(x1, ylow, x2, y2);
     legend->SetBorderSize(1);
     legend->SetFillColor(kWhite);
     legend->SetFillStyle(1001);
     legend->SetTextSize(0.025);
     auto& owned = legend_objects()[legend];
-    for (int s = 0; s < kNSpecies; ++s)
+    for (const int s : species)
     {
-      if (!speciesPresent.empty() && !speciesPresent.contains(s))
-      {
-        continue;
-      }
-      auto* l = new TLine();
-      l->SetLineColor(species_color(s));
-      l->SetLineStyle(style.truthStyle);
-      l->SetLineWidth(style.truthWidth);
-      owned.push_back(l);
-      legend->AddEntry(l, (std::string("truth ") + species_name(s)).c_str(), "l");
+      auto* box = new TLine();
+      box->SetLineColor(species_color(s));
+      box->SetLineStyle(1);
+      box->SetLineWidth(8);
+      owned.push_back(box);
+      legend->AddEntry(box, species_name(s), "l");
     }
+    auto* truthLine = new TLine();
+    truthLine->SetLineColor(kGray + 2);
+    truthLine->SetLineStyle(style.truthStyle);
+    truthLine->SetLineWidth(style.truthWidth);
+    owned.push_back(truthLine);
+    legend->AddEntry(truthLine, "truth trajectory", "l");
     if (withReco)
     {
-      auto* l = new TLine();
-      l->SetLineColor(kBlack);
-      l->SetLineStyle(style.recoStyle);
-      l->SetLineWidth(style.recoWidth);
-      owned.push_back(l);
-      legend->AddEntry(l, "reco (color of matched particle)", "l");
+      auto* recoLine = new TLine();
+      recoLine->SetLineColor(kGray + 2);
+      recoLine->SetLineStyle(style.recoStyle);
+      recoLine->SetLineWidth(style.recoWidth);
+      owned.push_back(recoLine);
+      legend->AddEntry(recoLine, "reco (color of matched particle)", "l");
     }
     return legend;
+  }
+
+  void close_canvas(TCanvas* canvas, const std::vector<TObject*>& drawn)
+  {
+    if (!canvas)
+    {
+      return;
+    }
+    if (TList* primitives = canvas->GetListOfPrimitives())
+    {
+      for (TObject* obj : drawn)
+      {
+        if (!obj)
+        {
+          continue;
+        }
+        // an object drawn more than once in this pad appears more than once
+        while (primitives->Remove(obj))
+        {
+        }
+      }
+    }
+    delete canvas;
   }
 
   void delete_legend(TLegend* legend)

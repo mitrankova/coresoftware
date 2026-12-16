@@ -28,6 +28,7 @@
 #include <vector>
 
 class PHCompositeNode;
+class TCanvas;
 class TLegend;
 class TObject;
 class TPolyLine3D;
@@ -138,8 +139,9 @@ namespace Tpc_SimTruthDisplayTools
     // selected particles, by G4 track id
     const std::map<int, Particle>& particles() const { return m_particles; }
 
-    // truth particle that gave most of the ADC of these hits (any particle, selected or not);
-    // 0 if none. fraction = its share of the matched ADC.
+    // truth particle of these hits (any particle, selected or not): each hit votes, with its ADC,
+    // for the particle that deposited most of its charge; 0 if none. fraction = the winner's share
+    // of the voting ADC.
     int dominant_particle(const std::vector<HitIndex>& hits, double* fraction = nullptr) const;
 
     // species of any particle that left signal or G4 hits in this event (kOther if unknown)
@@ -149,7 +151,7 @@ namespace Tpc_SimTruthDisplayTools
 
    private:
     std::map<int, Particle> m_particles;
-    std::map<unsigned long long, std::vector<std::pair<int, double>>> m_hitTruth;  // hit -> (track id, ADC share)
+    std::map<unsigned long long, std::vector<std::pair<int, double>>> m_hitTruth;  // hit -> (track id, ADC share by deposited energy)
     std::map<int, int> m_speciesAll;
   };
 
@@ -163,11 +165,17 @@ namespace Tpc_SimTruthDisplayTools
   std::vector<TPolyLine3D*> make_lines(const std::vector<std::array<double, 3>>& points,
                                        const std::vector<bool>& breakBefore);
 
-  // Legend with one line per species (truth style) and, if withReco, the reco line style.
+  // Legend with one colored entry per species in speciesPresent (all species if empty), then the
+  // truth line style and, if withReco, the reco line style. Its height follows the number of rows.
   // The returned legend owns the dummy objects it shows; delete them with delete_legend().
   TLegend* make_legend(double x1, double y1, double x2, double y2, const LineStyle& style,
                        bool withReco, const std::set<int>& speciesPresent);
   void delete_legend(TLegend* legend);
+
+  // Delete a canvas after it was written, without letting it delete the objects drawn in it:
+  // they are first taken out of its list of primitives. The caller owns and deletes them, and
+  // may draw the same objects in the next canvas.
+  void close_canvas(TCanvas* canvas, const std::vector<TObject*>& drawn);
 }  // namespace Tpc_SimTruthDisplayTools
 
 #endif

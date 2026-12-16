@@ -690,7 +690,11 @@ namespace
       c->Modified();
       c->Update();
       c->Write();
-      delete c;
+      // the same truth lines are drawn again in the next canvas: the canvas must not delete them
+      std::vector<TObject*> drawn = {frame, leg};
+      drawn.insert(drawn.end(), truth.begin(), truth.end());
+      drawn.insert(drawn.end(), reco.begin(), reco.end());
+      Tpc_SimTruthDisplayTools::close_canvas(c, drawn);
       Tpc_SimTruthDisplayTools::delete_legend(leg);
     };
 
@@ -917,11 +921,19 @@ int Tpc_ModuleTrackDisplay_Sim::process_event(PHCompositeNode* topNode)
     }
 
     int color = track_color(itrk);
+    int reco_species = -1;  // species of the matched particle, for the legend
     if (m_recoColorByTruth)
     {
       const int truth_id = m_truth.dominant_particle(hit_indices);
-      color = truth_id != 0 ? Tpc_SimTruthDisplayTools::species_color(m_truth.species_of_track(truth_id))
-                            : m_style.unmatchedRecoColor;
+      if (truth_id != 0)
+      {
+        reco_species = m_truth.species_of_track(truth_id);
+        color = Tpc_SimTruthDisplayTools::species_color(reco_species);
+      }
+      else
+      {
+        color = m_style.unmatchedRecoColor;
+      }
     }
 
     for (auto& pg : points_by_group)
@@ -934,6 +946,10 @@ int Tpc_ModuleTrackDisplay_Sim::process_event(PHCompositeNode* topNode)
       }
       GraphBundle& b = get_bundle(bundles, key, m_idealPadMap);
       b.has_reco = true;
+      if (reco_species >= 0)
+      {
+        b.species_present.insert(reco_species);
+      }
 
       if (m_drawHits)
       {

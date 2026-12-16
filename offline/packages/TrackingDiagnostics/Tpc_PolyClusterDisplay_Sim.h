@@ -13,7 +13,10 @@
 //   reco            clusters, lines and PCA markers colored by the species of the particle that
 //                   gave most of the track's ADC (gray if none); setRecoColorByTruth(false)
 //                   restores the track palette.
-//   clusters        setDrawClusters(false) draws only lines and vertices.
+//   clusters        setDrawClusters(false) draws only lines and vertices. Only clusters of
+//                   assembled tracks with a final-track vertex inside the vertex z window are
+//                   colored (as Tpc_PolyClusterDisplay); with setDrawUnselectedClusters(true), the
+//                   default, all other valid clusters are added as small open gray circles.
 //
 // Needs G4TruthInfo and the G4HIT_* nodes; reco coloring also needs TRKR_HITSET,
 // TRKR_HITTRUTHASSOC and G4HIT_TPC.
@@ -63,6 +66,7 @@ class Tpc_PolyClusterDisplay_Sim : public SubsysReco
 
   // ---- what is drawn
   void setDrawClusters(bool v) { m_drawClusters = v; }  // false: only lines and vertices
+  void setDrawUnselectedClusters(bool v) { m_drawUnselectedClusters = v; }  // clusters without a selected final vertex, gray
   void setDrawRecoLines(bool v) { m_drawReco = v; }
   void setDrawTruth(bool v) { m_drawTruth = v; }
   void setDrawTruthVertices(bool v) { m_drawTruthVertices = v; }
@@ -110,6 +114,7 @@ class Tpc_PolyClusterDisplay_Sim : public SubsysReco
   bool m_useStraightLineTracks;
 
   bool m_drawClusters;
+  bool m_drawUnselectedClusters;
   bool m_drawReco;
   bool m_drawTruth;
   bool m_drawTruthVertices;
