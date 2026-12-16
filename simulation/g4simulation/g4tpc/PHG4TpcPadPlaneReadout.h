@@ -127,6 +127,7 @@ class PHG4TpcPadPlaneReadout : public PHG4TpcPadPlane
   int LoadZigZagPads();
   int BuildPadResponseTables();
   void rotatePointToReferenceSector(PHG4TpcGeom *geom, const double x, const double y, const unsigned int side, double &xNew, double &yNew);
+  static int boardPadToLocalPhibin(int j, int n, unsigned int side);
   static bool pointInPolygon(const double x, const double y, const std::vector<std::array<double, 2>> &poly);
   double gaussianOverPolygon(const double xc, const double yc, const double sigma, const double reach, const double step, const std::vector<std::array<double, 2>> &poly) const;
 

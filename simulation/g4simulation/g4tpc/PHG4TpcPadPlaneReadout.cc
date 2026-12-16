@@ -1226,6 +1226,20 @@ void PHG4TpcPadPlaneReadout::rotatePointToReferenceSector(PHG4TpcGeom *geom, con
 }
 
 //_________________________________________________________
+int PHG4TpcPadPlaneReadout::boardPadToLocalPhibin(const int j, const int n, const unsigned int side)
+{
+  // The phi bin of a pad runs from the sector's max phi downwards on both sides
+  // (PHG4TpcGeomv2::get_phi: phi = sector_max_phi - (bin + 0.5) * phistep).
+  // On the north side (side 1) the board frame of rotatePointToReferenceSector is only rotated,
+  // and the board pad index maps to the phi bin reversed (n - 1 - j); this reproduces the G4
+  // trajectories. On the south side (side 0) the frame is also mirrored (x -> -x), which reverses
+  // the phi order of the board pads once more, so there the board pad index is the phi bin.
+  // Reversing it on side 0 as well put all side-0 charge on the pad mirrored about the sector
+  // centre, which flips the curvature (and the reconstructed charge) of every side-0 track.
+  return (side == 0) ? j : (n - 1 - j);
+}
+
+//_________________________________________________________
 bool PHG4TpcPadPlaneReadout::pointInPolygon(const double x, const double y, const std::vector<std::array<double, 2>> &poly)
 {
   const size_t n = poly.size();
@@ -1332,7 +1346,7 @@ void PHG4TpcPadPlaneReadout::addDirectPadShares(const unsigned int side, const u
       const double f = gaussianOverPolygon(xn, yn, sigmaT, reach, step, pads[j].vertices);
       if (f > 0)
       {
-        shares.push_back({geom, row, sector * n + (n - 1 - j), f});
+        shares.push_back({geom, row, sector * n + boardPadToLocalPhibin(j, n, side), f});
       }
     }
   }
@@ -1414,7 +1428,7 @@ void PHG4TpcPadPlaneReadout::addTablePadShares(const unsigned int side, const un
       {
         continue;  // beyond the module edge
       }
-      shares.push_back({rowgeom, static_cast<unsigned int>(row), sector * n + (n - 1 - j), f});
+      shares.push_back({rowgeom, static_cast<unsigned int>(row), sector * n + boardPadToLocalPhibin(j, n, side), f});
     }
   }
 }
