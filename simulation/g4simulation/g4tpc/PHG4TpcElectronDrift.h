@@ -95,6 +95,11 @@ class PHG4TpcElectronDrift : public SubsysReco, public PHParameterInterface
   void set_ClusHitsVerbose(bool set = true) { record_ClusHitsVerbose = set; };
   void set_zero_bfield_flag(bool flag) { zero_bfield = flag; };
   void set_zero_bfield_diffusion_factor(double f) { zero_bfield_diffusion_factor = f; };
+  //! Accept a Garfield forward LUT made with B = 0 while Geant runs with a magnetic field
+  //! (off by default). For a uniform drift field along z, B parallel to E does not change
+  //! the drift path or time, so a zero-field LUT is a valid non-distorted transport; the
+  //! transverse diffusion stays the in-field value (zero_bfield stays false).
+  void set_garfield_allow_zero_field_lut_with_field(bool flag) { m_garfield_allow_zero_field_lut_with_field = flag; }
   void use_PDG_gas_params() { m_use_PDG_gas_params = true; }
   ClusHitsVerbosev1 *mClusHitsVerbose{nullptr};
 
@@ -156,6 +161,7 @@ class PHG4TpcElectronDrift : public SubsysReco, public PHParameterInterface
   bool do_ElectronDriftQAHistos{false};
   bool do_getReachReadout{false};
   bool zero_bfield{false};
+  bool m_garfield_allow_zero_field_lut_with_field{false};
   bool m_use_primary_cluster_ionization{false};
   bool m_use_PDG_gas_params{false};
   double m_garfield_max_nominal_time_mismatch{0.02};

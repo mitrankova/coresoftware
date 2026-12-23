@@ -508,7 +508,11 @@ bool PHG4TpcElectronDrift::check_garfield_configuration(
   const auto &metadata = m_distortionMap->garfield_lut_metadata();
   const double inner_radius = parameters.get_double_param("gas_inner_radius");
   const double outer_radius = parameters.get_double_param("gas_outer_radius");
-  if (!(inner_radius > 0.0 && outer_radius > inner_radius) || metadata.zero_magnetic_field != zero_bfield)
+  // zero-field LUT accepted with the in-field drift setting only on explicit request
+  const bool zero_field_lut_in_field = metadata.zero_magnetic_field && !zero_bfield &&
+                                       m_garfield_allow_zero_field_lut_with_field;
+  if (!(inner_radius > 0.0 && outer_radius > inner_radius) ||
+      (metadata.zero_magnetic_field != zero_bfield && !zero_field_lut_in_field))
   {
     std::cerr << Name() << ": invalid gas radii or mismatched zero-field setting" << std::endl;
     return false;
@@ -556,6 +560,13 @@ bool PHG4TpcElectronDrift::check_garfield_configuration(
   }
 
   const auto *field = runNode ? findNode::getClass<PHFieldConfig>(runNode, PHFieldUtility::GetDSTConfigNodeName()) : nullptr;
+  if (zero_field_lut_in_field)
+  {
+    std::cout << Name() << ": WARNING: zero-field Garfield LUT used with the Geant magnetic field"
+              << " (set_garfield_allow_zero_field_lut_with_field). Valid only for a drift field"
+              << " parallel to B, e.g. non-distorted simulation; transverse diffusion is the in-field value." << std::endl;
+    return true;
+  }
   if (metadata.zero_magnetic_field)
   {
     // The drift flag controls diffusion independently of the Geant field.
