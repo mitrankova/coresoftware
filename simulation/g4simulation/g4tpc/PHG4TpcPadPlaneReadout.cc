@@ -546,10 +546,6 @@ void PHG4TpcPadPlaneReadout::MapToPadPlane(
   }
   if (!(tnorm > 0.))
   {
-    return;
-  }
-  for (unsigned int it = 0; it < adc_tbin.size(); ++it)
-  {
     m_NHits++;
     return;
   }
